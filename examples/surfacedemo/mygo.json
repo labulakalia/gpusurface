@@ -1,0 +1,7 @@
+{
+  "name": "GPU Surface Demo",
+  "identifier": "dev.gpusurface.demo",
+  "out": "build",
+  "android": {"minSdk": 26},
+  "ios": {"minimumSystemVersion": "17.0"}
+}

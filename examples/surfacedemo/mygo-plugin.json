@@ -1,0 +1,7 @@
+{
+  "mobile": {
+    "id": "gpusurface_demo",
+    "android": {"sources": ["host/android/*.kt"], "class": "SurfaceDemoPlugin"},
+    "ios": {"sources": ["host/ios/*.swift"], "class": "SurfaceDemoPlugin", "frameworks": ["UIKit", "Metal", "CoreVideo", "IOSurface", "QuartzCore"]}
+  }
+}
