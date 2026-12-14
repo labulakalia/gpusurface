@@ -48,9 +48,10 @@ type waySurface struct {
 	// clock is the clock wp_presentation reports on.
 	clock atomic.Int32
 
-	imports map[uint64]*importedBuffer
-	owned   sync.Map // wl_buffer to release callback for caller-owned DMA-BUFs
-	shmBufs []*shmBuffer
+	imports   map[uint64]*importedBuffer
+	owned     sync.Map // wl_buffer to release callback for caller-owned DMA-BUFs
+	feedbacks sync.Map // in-flight wp_presentation_feedback proxies
+	shmBufs   []*shmBuffer
 
 	dispatch func(func())
 }
@@ -60,6 +61,7 @@ type waySurface struct {
 type importedBuffer struct {
 	buf    wl.Proxy
 	failed bool
+	busy   atomic.Bool
 }
 
 // shmBuffer is one of the surface's own wl_shm buffers, which frames in
@@ -186,7 +188,7 @@ func (w *waySurface) subsurface(parent wl.Proxy) (surf, sub, view wl.Proxy, err 
 // commit even when GTK's scene did not change and has no damage.
 func (w *waySurface) queueParentCommit() {
 	redraw := func() {
-		if w.s.closed {
+		if w.s.closed.Load() {
 			return
 		}
 		if gtk.waylandForceNextCommit != 0 {
@@ -244,7 +246,8 @@ func (w *waySurface) present(d *DMABuf, tag, submitted int64, rec int, forceRGB 
 
 // presentOwned imports an uncached buffer, because its ownership ends at
 // wl_buffer.release rather than at the end of a decoder surface pool.
-func (w *waySurface) presentOwned(d *DMABuf, width, height int, release func()) error {
+func (w *waySurface) presentOwned(d *DMABuf, width, height int, tag int64, release func()) error {
+	submitted := Now()
 	n, moved := w.s.area()
 	if !n.hasArea() {
 		// An unattached frame has no compositor lease.
@@ -268,8 +271,9 @@ func (w *waySurface) presentOwned(d *DMABuf, width, height int, release func()) 
 		buf.Destroy(0)
 		return err
 	}
+	rec := w.s.timings.start(submitted)
 	w.videoView.Marshal(wl.ViewportSetSource, nil, 0, 0, 0, wl.Fixed(float64(width)), wl.Fixed(float64(height)))
-	w.commitBuffer(n, buf, width, height, 0, Now(), -1)
+	w.commitBuffer(n, buf, width, height, tag, submitted, rec)
 	return nil
 }
 
@@ -307,15 +311,17 @@ func (w *waySurface) commitBuffer(n Native, buf wl.Proxy, width, height int, tag
 	if w.presentation != 0 && (rec >= 0 || w.s.presented.Load() != nil) {
 		w.feedback(tag, submitted, rec)
 	}
+	// Record Encoded before committing and flushing so the event goroutine
+	// cannot race on timings.recs[rec] when wp_presentation resolves it.
+	if rec >= 0 {
+		w.s.timings.recs[rec].Encoded = Now()
+	}
 	w.video.Marshal(wl.SurfaceCommit, nil, 0)
 	if moved {
 		w.back.Marshal(wl.SurfaceCommit, nil, 0)
 		w.queueParentCommit()
 	}
 	w.q.Flush()
-	if rec >= 0 {
-		w.s.timings.recs[rec].Encoded = Now()
-	}
 }
 
 // feedback asks when the commit that follows reaches the screen.
@@ -324,6 +330,7 @@ func (w *waySurface) feedback(tag, submitted int64, rec int) {
 	if fb == 0 {
 		return
 	}
+	w.feedbacks.Store(fb, struct{}{})
 	fb.Listen(func(op uint32, e wl.Event) {
 		var at int64
 		switch op {
@@ -337,6 +344,7 @@ func (w *waySurface) feedback(tag, submitted int64, rec int) {
 		default:
 			return
 		}
+		w.feedbacks.Delete(fb)
 		fb.Free()
 		w.s.timings.resolve(rec, at)
 		if f := w.s.presented.Load(); f != nil {
@@ -351,13 +359,7 @@ func (w *waySurface) bufferFor(d *DMABuf, forceRGB bool) (wl.Proxy, error) {
 		return 0, ErrFormat
 	}
 	if d.hasFDs() && w.takesDMABuf(d.Fourcc, d.Modifier) {
-		if b, err := w.imported(d, func(d *DMABuf) (wl.Proxy, error) {
-			buf, err := w.importDMABuf(d)
-			if err == nil {
-				w.listenRelease(buf, nil)
-			}
-			return buf, err
-		}); err == nil {
+		if b, err := w.imported(d, w.importDMABuf); err == nil {
 			return b, nil
 		}
 	}
@@ -407,17 +409,31 @@ func (w *waySurface) imported(d *DMABuf, mk func(*DMABuf) (wl.Proxy, error)) (wl
 		if b.failed {
 			return 0, ErrFormat
 		}
+		b.busy.Store(true)
 		return b.buf, nil
 	}
 	if len(w.imports) >= 64 {
-		for k, b := range w.imports {
-			b.buf.Destroy(0)
-			delete(w.imports, k)
-		}
+		evictIdleImports(w.imports, func(b wl.Proxy) { b.Destroy(0) })
 	}
 	buf, err := mk(d)
-	w.imports[d.Serial] = &importedBuffer{buf: buf, failed: err != nil}
+	entry := &importedBuffer{buf: buf, failed: err != nil}
+	if err == nil {
+		entry.busy.Store(true)
+		w.listenRelease(buf, &entry.busy)
+	}
+	w.imports[d.Serial] = entry
 	return buf, err
+}
+
+func evictIdleImports(imports map[uint64]*importedBuffer, destroy func(wl.Proxy)) {
+	for k, b := range imports {
+		if b.failed || !b.busy.Load() {
+			if b.buf != 0 {
+				destroy(b.buf)
+			}
+			delete(imports, k)
+		}
+	}
 }
 
 // importDMABuf makes a wl_buffer of d's DMA-BUFs and waits for the
@@ -433,12 +449,20 @@ func (w *waySurface) importDMABuf(d *DMABuf) (wl.Proxy, error) {
 		ok  bool
 	}
 	done := make(chan result, 1)
+	var timedOut atomic.Bool
 	params.Listen(func(op uint32, e wl.Event) {
 		switch op {
 		case 0:
-			done <- result{e.Proxy(0), true}
+			buf := e.Proxy(0)
+			if timedOut.Load() {
+				buf.Destroy(0)
+				return
+			}
+			done <- result{buf, true}
 		case 1:
-			done <- result{}
+			if !timedOut.Load() {
+				done <- result{}
+			}
 		}
 	})
 	for i := range d.Planes {
@@ -451,6 +475,14 @@ func (w *waySurface) importDMABuf(d *DMABuf) (wl.Proxy, error) {
 	select {
 	case r = <-done:
 	case <-time.After(time.Second):
+		timedOut.Store(true)
+		select {
+		case late := <-done:
+			if late.ok && late.buf != 0 {
+				late.buf.Destroy(0)
+			}
+		default:
+		}
 	}
 	params.Destroy(0)
 	if !r.ok {
@@ -608,6 +640,15 @@ func (b *shmBuffer) destroy() {
 }
 
 func (w *waySurface) close() {
+	// Stop event dispatch before destroying proxies or unmapping shm buffers,
+	// then destroy the Wayland event queue last.
+	w.q.Stop()
+	w.feedbacks.Range(func(key, _ any) bool {
+		fb := key.(wl.Proxy)
+		w.feedbacks.Delete(fb)
+		fb.Free()
+		return true
+	})
 	for _, p := range []wl.Proxy{w.videoView, w.videoSub, w.video, w.backView, w.backSub, w.back} {
 		p.Destroy(0)
 	}

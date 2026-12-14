@@ -74,6 +74,9 @@ func (s *Surface) HDR10() bool { return s.hdr.Load() }
 // it from the thread that presents, between presents, or before the
 // first.
 func (s *Surface) SetHDR10(on bool) error {
+	if s.closing.Load() {
+		return ErrClosed
+	}
 	if on == s.hdr.Load() {
 		return nil
 	}

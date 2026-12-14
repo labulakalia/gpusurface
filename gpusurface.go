@@ -133,6 +133,9 @@ var ErrUnsupported = errors.New("gpusurface: not supported on this platform")
 // not take.
 var ErrFormat = errors.New("gpusurface: unsupported frame format")
 
+// ErrClosed reports an operation on a surface after Close.
+var ErrClosed = errors.New("gpusurface: surface is closed")
+
 // timings records the frames' Timing, from the first, up to its capacity.
 type timings struct {
 	recs []Timing

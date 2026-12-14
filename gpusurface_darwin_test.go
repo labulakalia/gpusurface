@@ -3,6 +3,7 @@
 package gpusurface
 
 import (
+	"errors"
 	"os"
 	"runtime"
 	"sync"
@@ -285,5 +286,50 @@ func TestWindowedPresentKeepsAspect(t *testing.T) {
 	want, _ := fitRect(64, 36, uintptr(dw), uintptr(dh))
 	if s.Direct() || s.fit != want || s.fit[1] >= 1 {
 		t.Fatalf("windowed fit %v in %dx%d (direct %v), want %v", s.fit, dw, dh, s.Direct(), want)
+	}
+}
+
+func TestNewRejectsNegativeTimings(t *testing.T) {
+	if _, err := New(Options{Window: 1, Timings: -1}); err == nil {
+		t.Fatal("New accepted negative Timings")
+	}
+}
+
+func TestOnPresentedNilClearsHandler(t *testing.T) {
+	s := &Surface{}
+	s.OnPresented(func(tag, submitted, presented int64) {})
+	if s.onPresented.Load() == nil {
+		t.Fatal("OnPresented handler was not stored")
+	}
+	s.OnPresented(nil)
+	if s.onPresented.Load() != nil {
+		t.Fatal("OnPresented(nil) left a non-nil pointer")
+	}
+
+	s.OnPresentedGPU(func(tag, submitted, gpuDone, presented int64) {})
+	if s.onPresentedGPU.Load() == nil {
+		t.Fatal("OnPresentedGPU handler was not stored")
+	}
+	s.OnPresentedGPU(nil)
+	if s.onPresentedGPU.Load() != nil {
+		t.Fatal("OnPresentedGPU(nil) left a non-nil pointer")
+	}
+}
+
+func TestClosedSurfaceGuards(t *testing.T) {
+	s := &Surface{}
+	s.Close()
+	s.Close()
+	if err := s.Present(1); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Present after Close = %v, want ErrClosed", err)
+	}
+	if err := s.PresentTagged(1, 42); !errors.Is(err, ErrClosed) {
+		t.Fatalf("PresentTagged after Close = %v, want ErrClosed", err)
+	}
+	if err := s.Resize(640, 480); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Resize after Close = %v, want ErrClosed", err)
+	}
+	if err := s.SetHDR10(true); !errors.Is(err, ErrClosed) {
+		t.Fatalf("SetHDR10 after Close = %v, want ErrClosed", err)
 	}
 }

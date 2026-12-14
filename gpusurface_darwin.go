@@ -5,6 +5,7 @@ package gpusurface
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -260,8 +261,11 @@ type Surface struct {
 	onPresentedGPU             atomic.Pointer[func(tag, submitted, gpuDone, presented int64)]
 	// refresh is the window's screen's refresh period in nanoseconds, as
 	// the system states it, read on the main thread.
-	refresh atomic.Int64
-	scale   float64
+	refresh    atomic.Int64
+	scale      atomic.Uint64
+	closing    atomic.Bool
+	closed     atomic.Bool
+	callbackMu sync.RWMutex
 
 	// size is the drawables' size, width << 32 | height. sizeMu orders
 	// the changes of it and of direct mode; viewW and viewH are the size
@@ -327,11 +331,14 @@ fragment float4 fs_yuv2020(VOut in [[stage_in]], texture2d<float> y [[texture(0)
 // New makes a surface filling opts.Window, an NSWindow*, on the main
 // thread. Present may then be called from one other thread.
 func New(opts Options) (s *Surface, err error) {
-	if err := load(); err != nil {
-		return nil, err
-	}
 	if opts.Window == 0 {
 		return nil, errors.New("gpusurface: no window")
+	}
+	if opts.Timings < 0 {
+		return nil, fmt.Errorf("gpusurface: negative timings %d", opts.Timings)
+	}
+	if err := load(); err != nil {
+		return nil, err
 	}
 	s = &Surface{window: opts.Window, pixelFormat: pixelFormatBGRA8Unorm, fit: [4]float32{1, 1, 0, 0}}
 	if opts.Drawable10Bit || opts.HDR10 {
@@ -368,6 +375,9 @@ func New(opts Options) (s *Surface, err error) {
 
 	view := send(opts.Window, "contentView")
 	scale := lib.msgFloat(opts.Window, objc.RegisterName("backingScaleFactor"))
+	if scale <= 0 {
+		scale = 1
+	}
 	bounds := lib.msgRect(view, objc.RegisterName("bounds"))
 	viewBounds := bounds
 	bounds.X, bounds.Y = 0, 0
@@ -390,7 +400,7 @@ func New(opts Options) (s *Surface, err error) {
 	}
 	lib.msgSetRect(layer, objc.RegisterName("setFrame:"), bounds)
 	lib.msgSetFloat(layer, objc.RegisterName("setContentsScale:"), scale)
-	s.scale = scale
+	s.scale.Store(math.Float64bits(scale))
 	s.viewW, s.viewH = int(bounds.W*scale), int(bounds.H*scale)
 	s.setDrawableSize(layer, s.viewW, s.viewH)
 	s.readRefresh()
@@ -501,8 +511,8 @@ func (s *Surface) Size() (w, h int) {
 }
 
 // Scale returns the window's backing scale factor when the surface was
-// made: pixels a point.
-func (s *Surface) Scale() float64 { return s.scale }
+// made or last refreshed: pixels a point.
+func (s *Surface) Scale() float64 { return math.Float64frombits(s.scale.Load()) }
 
 func (s *Surface) setDrawableSize(layer uintptr, w, h int) {
 	lib.msgSetSize(layer, objc.RegisterName("setDrawableSize:"), cgSize{float64(w), float64(h)})
@@ -514,6 +524,9 @@ func (s *Surface) setDrawableSize(layer uintptr, w, h int) {
 // In direct mode the drawables keep the screen's size, and take w x h once
 // it ends.
 func (s *Surface) Resize(w, h int) error {
+	if s.closing.Load() {
+		return ErrClosed
+	}
 	if w <= 0 || h <= 0 {
 		return fmt.Errorf("gpusurface: size %dx%d", w, h)
 	}
@@ -528,7 +541,17 @@ func (s *Surface) Resize(w, h int) error {
 		return nil
 	}
 	if s.host == 0 {
-		lib.msgSetRect(s.layer, objc.RegisterName("setFrame:"), cgRect{W: float64(w) / s.scale, H: float64(h) / s.scale})
+		scale := s.Scale()
+		if s.layer != 0 {
+			if ls := lib.msgFloat(s.layer, objc.RegisterName("contentsScale")); ls > 0 {
+				scale = ls
+				s.scale.Store(math.Float64bits(scale))
+			}
+		}
+		if scale <= 0 {
+			scale = 1
+		}
+		lib.msgSetRect(s.layer, objc.RegisterName("setFrame:"), cgRect{W: float64(w) / scale, H: float64(h) / scale})
 	}
 	s.setDrawableSize(s.layer, w, h)
 	send(class("CATransaction"), "flush")
@@ -544,6 +567,10 @@ var errNoDrawable = errors.New("gpusurface: no drawable")
 // newer frame replaced it first), on the clock Now reads. Set it before
 // the first present.
 func (s *Surface) OnPresented(f func(tag, submitted, presented int64)) {
+	if f == nil {
+		s.onPresented.Store(nil)
+		return
+	}
 	s.onPresented.Store(&f)
 }
 
@@ -552,6 +579,10 @@ func (s *Surface) OnPresented(f func(tag, submitted, presented int64)) {
 // surface scanned out directly a frame shows at the first refresh after
 // that time; a compositor shows it a refresh or more later.
 func (s *Surface) OnPresentedGPU(f func(tag, submitted, gpuDone, presented int64)) {
+	if f == nil {
+		s.onPresentedGPU.Store(nil)
+		return
+	}
 	s.onPresentedGPU.Store(&f)
 }
 
@@ -563,6 +594,9 @@ func (s *Surface) Present(surface uintptr) error { return s.PresentTagged(surfac
 // PresentTagged is Present with a tag the OnPresented handler receives
 // back for this frame.
 func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
+	if s.closing.Load() {
+		return ErrClosed
+	}
 	submitted := Now()
 	// The autorelease pool belongs to the thread.
 	runtime.LockOSThread()
@@ -607,6 +641,9 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	}
 	msg(enc, selEndEncoding)
 	i := s.timings.start(submitted)
+	if i >= 0 {
+		s.timings.recs[i].Encoded = Now()
+	}
 	if i >= 0 || s.onPresented.Load() != nil || s.onPresentedGPU.Load() != nil {
 		id := int64(msg(d, selDrawableID))
 		p := &s.pending[id%pendingRing]
@@ -624,9 +661,6 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	msg1(cb, selPresentDrawable, d)
 	msg(cb, selCommit)
 	syscall6(lib.poolPop, pool, 0, 0, 0, 0, 0)
-	if i >= 0 {
-		s.timings.recs[i].Encoded = Now()
-	}
 	return nil
 }
 
@@ -646,6 +680,11 @@ func onPresented(_ objc.Block, d objc.ID) {
 		return
 	}
 	s := v.(*Surface)
+	s.callbackMu.RLock()
+	defer s.callbackMu.RUnlock()
+	if s.closed.Load() {
+		return
+	}
 	id := int64(msg(uintptr(d), selDrawableID))
 	p := &s.pending[id%pendingRing]
 	if atomic.LoadInt64(&p.drawableID) != id {
@@ -755,15 +794,23 @@ func (t *timings) done() bool { return t.resolved.Load() >= t.next.Load() }
 // Close waits for the frames presented to reach the screen, a second at
 // most, and frees the surface.
 func (s *Surface) Close() {
+	if !s.closing.CompareAndSwap(false, true) {
+		return
+	}
 	deadline := time.Now().Add(time.Second)
 	for !s.timings.done() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
+	if s.layer != 0 {
+		surfaces.Delete(s.layer)
+	}
+	s.callbackMu.Lock()
+	s.closed.Store(true)
+	s.callbackMu.Unlock()
 	if s.direct.Load() {
 		s.SetDirect(false)
 	}
 	if s.layer != 0 {
-		surfaces.Delete(s.layer)
 		send(s.layer, "removeFromSuperlayer")
 	}
 	if s.host != 0 {
@@ -772,6 +819,7 @@ func (s *Surface) Close() {
 	for i := range s.cache {
 		release(&s.cache[i].tex[0])
 		release(&s.cache[i].tex[1])
+		s.cache[i].surface = 0
 	}
 	for i := range s.pending {
 		if cb := s.pending[i].cb.Swap(0); cb != 0 {

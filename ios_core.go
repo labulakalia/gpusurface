@@ -11,7 +11,7 @@ import (
 
 var (
 	errIOSGPU      = errors.New("gpusurface: Metal command buffer failed; recreate the surface")
-	errIOSClosed   = errors.New("gpusurface: surface is closed")
+	errIOSClosed   = ErrClosed
 	errIOSNotReady = errors.New("gpusurface: video target is not active or has no drawable")
 	errIOSBusy     = errors.New("gpusurface: GPU frame limit reached")
 )

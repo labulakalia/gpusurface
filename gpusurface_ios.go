@@ -7,9 +7,6 @@ import (
 	"runtime"
 )
 
-// ErrClosed reports an operation on an iOS surface after Close.
-var ErrClosed = errIOSClosed
-
 // ErrNotReady reports a detached, inactive, zero-sized, or unavailable iOS target.
 // The caller retains its input and can retry when the target becomes active.
 var ErrNotReady = errIOSNotReady

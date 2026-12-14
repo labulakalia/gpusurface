@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -274,6 +275,8 @@ type Surface struct {
 	tearing              bool
 	adapterName          string
 	width, height        int
+	size                 atomic.Uint64
+	closed               atomic.Bool
 
 	// dcomp, target and visual show the swap chain with Options.Composite.
 	dcomp, target, visual uintptr
@@ -293,6 +296,9 @@ type Surface struct {
 func New(opts Options) (s *Surface, err error) {
 	if opts.Window == 0 {
 		return nil, errors.New("gpusurface: no window")
+	}
+	if opts.Timings < 0 {
+		return nil, fmt.Errorf("gpusurface: negative timings %d", opts.Timings)
 	}
 	s = &Surface{hwnd: opts.Window}
 	s.timings.recs = make([]Timing, opts.Timings)
@@ -489,7 +495,10 @@ func (s *Surface) Device() uintptr  { return s.device }
 func (s *Surface) Context() uintptr { return s.ctx }
 
 // Size returns the size of the swap chain's buffers in pixels.
-func (s *Surface) Size() (w, h int) { return s.width, s.height }
+func (s *Surface) Size() (w, h int) {
+	v := s.size.Load()
+	return int(v >> 32), int(uint32(v))
+}
 
 // SwapChain returns the surface's IDXGISwapChain1, as for its HDR metadata.
 func (s *Surface) SwapChain() uintptr { return s.swapChain }
@@ -508,6 +517,12 @@ func (s *Surface) Present(texture uintptr) error { return s.PresentSlice(texture
 // the whole texture. A picture of another shape than the swap chain shows
 // whole between black bars.
 func (s *Surface) PresentSlice(texture uintptr, slice, width, height int) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.rtv == 0 {
+		return errors.New("gpusurface: render target unavailable")
+	}
 	submitted := Now()
 	f := s.wrap(texture, slice, width, height)
 	if f == nil {
@@ -563,7 +578,7 @@ func (s *Surface) wrap(texture uintptr, slice, width, height int) *frameViews {
 	}
 	var td texture2DDesc
 	call(texture, texGetDesc, uintptr(unsafe.Pointer(&td)))
-	if slice < 0 || uint32(slice) >= max(td.ArraySize, 1) || uint32(width) > td.Width || uint32(height) > td.Height {
+	if slice < 0 || width < 0 || height < 0 || uint32(slice) >= max(td.ArraySize, 1) || uint32(width) > td.Width || uint32(height) > td.Height {
 		return nil
 	}
 	f := frameViews{slice: slice, width: width, height: height, visibleW: int(td.Width), visibleH: int(td.Height)}
@@ -620,6 +635,9 @@ func (s *Surface) wrap(texture uintptr, slice, width, height int) *frameViews {
 // window's client area changed; zero takes the client area's size. Call it
 // from the thread that presents.
 func (s *Surface) Resize(w, h int) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
 	if w < 0 || h < 0 {
 		return fmt.Errorf("gpusurface: size %dx%d", w, h)
 	}
@@ -657,6 +675,7 @@ func (s *Surface) viewBackBuffer() error {
 		return fmt.Errorf("gpusurface: cannot view the back buffer: %#x", uint32(hr))
 	}
 	s.width, s.height = int(bd.Width), int(bd.Height)
+	s.size.Store(uint64(bd.Width)<<32 | uint64(bd.Height))
 	s.vp = viewport{W: float32(bd.Width), H: float32(bd.Height), MaxDepth: 1}
 	return nil
 }
@@ -671,6 +690,10 @@ func (s *Surface) fitViewport(fw, fh int) (bars bool) {
 
 // Close frees the surface.
 func (s *Surface) Close() {
+	if !s.closed.CompareAndSwap(false, true) {
+		return
+	}
+	s.size.Store(0)
 	if s.ctx != 0 {
 		call(s.ctx, ctxFlush)
 	}
@@ -678,6 +701,7 @@ func (s *Surface) Close() {
 		free(&s.cache[i].srv[0])
 		free(&s.cache[i].srv[1])
 		free(&s.cache[i].crop)
+		s.cache[i].tex = 0
 	}
 	if s.target != 0 {
 		call(s.target, dcompTargetSetRoot, 0)

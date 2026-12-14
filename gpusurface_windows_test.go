@@ -3,6 +3,7 @@
 package gpusurface
 
 import (
+	"errors"
 	"runtime"
 	"syscall"
 	"testing"
@@ -152,5 +153,33 @@ func TestFitViewport(t *testing.T) {
 	}
 	if s.fitViewport(2560, 720) || s.vp != (viewport{W: 5120, H: 1440, MaxDepth: 1}) {
 		t.Fatalf("32:9 in 32:9: viewport %+v", s.vp)
+	}
+}
+
+func TestNewRejectsNegativeTimings(t *testing.T) {
+	if _, err := New(Options{Window: 1, Timings: -1}); err == nil {
+		t.Fatal("New accepted negative Timings")
+	}
+}
+
+func TestClosedAndMissingRTV(t *testing.T) {
+	s := &Surface{}
+	s.size.Store(uint64(1920)<<32 | 1080)
+	if w, h := s.Size(); w != 1920 || h != 1080 {
+		t.Fatalf("Size = %dx%d, want 1920x1080", w, h)
+	}
+	if err := s.PresentSlice(0, 0, 0, 0); err == nil {
+		t.Fatal("PresentSlice with nil RTV succeeded")
+	}
+	s.Close()
+	s.Close()
+	if w, h := s.Size(); w != 0 || h != 0 {
+		t.Fatalf("Size after Close = %dx%d, want 0x0", w, h)
+	}
+	if err := s.PresentSlice(0, 0, 0, 0); !errors.Is(err, ErrClosed) {
+		t.Fatalf("PresentSlice after Close = %v, want ErrClosed", err)
+	}
+	if err := s.Resize(640, 480); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Resize after Close = %v, want ErrClosed", err)
 	}
 }

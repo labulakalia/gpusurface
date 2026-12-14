@@ -4,7 +4,6 @@ package gpusurface
 
 import "time"
 
-var ErrClosed = errAndroidClosed
 var ErrNotReady = errAndroidNotReady
 var ErrContextLost = errAndroidContextLost
 

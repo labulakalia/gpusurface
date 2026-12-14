@@ -357,6 +357,7 @@ type Queue struct {
 
 	stop    [2]int
 	running chan struct{}
+	stopped bool
 }
 
 // NewQueue makes a queue on display, a struct wl_display* opened by
@@ -448,6 +449,10 @@ func (q *Queue) lost() error {
 // Run dispatches the queue's events on the calling goroutine until Close.
 func (q *Queue) Run() error {
 	q.mu.Lock()
+	if q.stopped {
+		q.mu.Unlock()
+		return nil
+	}
 	if q.running != nil {
 		q.mu.Unlock()
 		return errors.New("wl: the queue runs already")
@@ -509,19 +514,28 @@ const (
 	pollHup = 0x10
 )
 
-// Close stops Run, if it runs, and frees the queue and its registry. The
-// caller destroys its own objects on the queue first.
-func (q *Queue) Close() {
+// Stop stops Run, if it runs, and prevents future Run calls. Call Stop
+// before destroying Wayland proxies attached to this queue, then call Close.
+func (q *Queue) Stop() {
 	q.mu.Lock()
+	q.stopped = true
 	running := q.running
 	stop := q.stop
+	q.running = nil
+	q.stop = [2]int{-1, -1}
 	q.mu.Unlock()
 	if running != nil {
-		syscall.Write(stop[1], []byte{0})
+		_, _ = syscall.Write(stop[1], []byte{0})
 		<-running
-		syscall.Close(stop[0])
-		syscall.Close(stop[1])
+		_ = syscall.Close(stop[0])
+		_ = syscall.Close(stop[1])
 	}
+}
+
+// Close stops Run, if it runs, and frees the queue and its registry. The
+// caller destroys its own objects on the queue after Stop and before Close.
+func (q *Queue) Close() {
+	q.Stop()
 	if q.registry != 0 {
 		forget(q.registry)
 		purego.SyscallN(lib.proxyDestroy, uintptr(q.registry))

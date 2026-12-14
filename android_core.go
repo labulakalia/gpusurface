@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	errAndroidClosed      = errors.New("gpusurface: surface is closed")
+	errAndroidClosed      = ErrClosed
 	errAndroidNotReady    = errors.New("gpusurface: Android video target or input fence is not ready")
 	errAndroidContextLost = errors.New("gpusurface: EGL context lost; Attach to recreate the target")
 )

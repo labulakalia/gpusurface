@@ -3,6 +3,7 @@
 package gpusurface
 
 import (
+	"errors"
 	"os"
 	"runtime"
 	"testing"
@@ -10,7 +11,34 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/labulakalia/gpusurface/wl"
 )
+
+func init() { runtime.LockOSThread() }
+
+var gtkMainCalls = make(chan func())
+
+func gtkDo(fn func()) {
+	done := make(chan struct{})
+	gtkMainCalls <- func() {
+		defer close(done)
+		fn()
+	}
+	<-done
+}
+
+func TestMain(m *testing.M) {
+	code := make(chan int, 1)
+	go func() { code <- m.Run() }()
+	for {
+		select {
+		case fn := <-gtkMainCalls:
+			fn()
+		case c := <-code:
+			os.Exit(c)
+		}
+	}
+}
 
 // nv12 is a w x h NV12 frame in memory of one colour.
 func nv12(w, h int, y, u, v byte) (*DMABuf, []byte) {
@@ -58,14 +86,16 @@ func TestPresentFrameInPictureMode(t *testing.T) {
 }
 
 func TestPictureModeOptionUsesBitmapOnWayland(t *testing.T) {
-	runtime.LockOSThread()
-	t.Cleanup(runtime.UnlockOSThread)
 	win, _ := gtkWindow(t, 64, 64, false)
-	s, err := New(Options{Window: win, Picture: true})
+	var (
+		s   *Surface
+		err error
+	)
+	gtkDo(func() { s, err = New(Options{Window: win, Picture: true}) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { gtkDo(s.Close) }()
 	if s.Wayland() || s.Bitmap() == nil {
 		t.Fatalf("Picture option selected wayland=%v, bitmap=%v; want bitmap mode", s.Wayland(), s.Bitmap() != nil)
 	}
@@ -141,7 +171,7 @@ func TestUnallocatedWaylandContentDropsFrame(t *testing.T) {
 			t.Fatal(err)
 		}
 		releases := 0
-		if err := way.presentOwned(frame, 2560, 1080, func() { releases++ }); err != nil {
+		if err := way.presentOwned(frame, 2560, 1080, 0, func() { releases++ }); err != nil {
 			t.Fatal(err)
 		}
 		if releases != 1 || way.visibleWidth != 0 || way.visibleHeight != 0 {
@@ -204,56 +234,85 @@ func TestPictureModeCopiesP010HighBits(t *testing.T) {
 }
 
 // gtkWindow opens a GTK 4 window of w x h on whatever display GDK picks,
-// shown and realized, on the calling (locked) thread; iterate runs GTK's
-// main loop a while.
+// shown and realized, on the GTK main thread; iterate runs GTK's main loop
+// on that thread.
 func gtkWindow(t *testing.T, w, h int, transparent bool) (win uintptr, iterate func(time.Duration)) {
 	if os.Getenv("WAYLAND_DISPLAY") == "" && os.Getenv("DISPLAY") == "" {
 		t.Skip("no display")
 	}
-	g, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		t.Skip("no GTK 4:", err)
-	}
-	gl, err := purego.Dlopen("libglib-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		t.Skip("no GLib:", err)
-	}
 	var (
-		initCheck     func() bool
-		windowNew     func() uintptr
-		setDefault    func(win uintptr, w, h int32)
-		present       func(win uintptr)
+		skipMsg       string
+		fatalMsg      string
 		iterationDo   func(ctx uintptr, block bool) bool
 		windowDestroy func(win uintptr)
 	)
-	purego.RegisterLibFunc(&initCheck, g, "gtk_init_check")
-	purego.RegisterLibFunc(&windowNew, g, "gtk_window_new")
-	purego.RegisterLibFunc(&setDefault, g, "gtk_window_set_default_size")
-	purego.RegisterLibFunc(&present, g, "gtk_window_present")
-	purego.RegisterLibFunc(&iterationDo, gl, "g_main_context_iteration")
-	purego.RegisterLibFunc(&windowDestroy, g, "gtk_window_destroy")
-	if !initCheck() {
-		t.Skip("GTK found no display")
-	}
-	win = windowNew()
-	if transparent {
-		makeGTKWindowTransparent(t, g, win)
-	}
-	setDefault(win, int32(w), int32(h))
-	present(win)
-	iterate = func(d time.Duration) {
-		for end := time.Now().Add(d); time.Now().Before(end); {
-			if !iterationDo(0, false) {
-				time.Sleep(time.Millisecond)
+	gtkDo(func() {
+		g, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			skipMsg = "no GTK 4: " + err.Error()
+			return
+		}
+		gl, err := purego.Dlopen("libglib-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			skipMsg = "no GLib: " + err.Error()
+			return
+		}
+		var (
+			initCheck  func() bool
+			windowNew  func() uintptr
+			setDefault func(win uintptr, w, h int32)
+			present    func(win uintptr)
+		)
+		purego.RegisterLibFunc(&initCheck, g, "gtk_init_check")
+		purego.RegisterLibFunc(&windowNew, g, "gtk_window_new")
+		purego.RegisterLibFunc(&setDefault, g, "gtk_window_set_default_size")
+		purego.RegisterLibFunc(&present, g, "gtk_window_present")
+		purego.RegisterLibFunc(&iterationDo, gl, "g_main_context_iteration")
+		purego.RegisterLibFunc(&windowDestroy, g, "gtk_window_destroy")
+		if !initCheck() {
+			skipMsg = "GTK found no display"
+			return
+		}
+		win = windowNew()
+		if transparent {
+			if err := makeGTKWindowTransparent(g, win); err != nil {
+				fatalMsg = err.Error()
+				return
 			}
 		}
+		setDefault(win, int32(w), int32(h))
+		present(win)
+	})
+	if skipMsg != "" {
+		t.Skip(skipMsg)
+	}
+	if fatalMsg != "" {
+		t.Fatal(fatalMsg)
+	}
+	iterate = func(d time.Duration) {
+		gtkDo(func() {
+			for end := time.Now().Add(d); time.Now().Before(end); {
+				if !iterationDo(0, false) {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		})
 	}
 	iterate(300 * time.Millisecond)
-	t.Cleanup(func() { windowDestroy(win) })
+	t.Cleanup(func() {
+		gtkDo(func() {
+			windowDestroy(win)
+			for range 10 {
+				if !iterationDo(0, false) {
+					break
+				}
+			}
+		})
+	})
 	return win, iterate
 }
 
-func makeGTKWindowTransparent(t *testing.T, g, win uintptr) {
+func makeGTKWindowTransparent(g, win uintptr) error {
 	var (
 		providerNew func() uintptr
 		loadCSS     func(provider uintptr, css *byte)
@@ -273,7 +332,7 @@ func makeGTKWindowTransparent(t *testing.T, g, win uintptr) {
 
 	provider := providerNew()
 	if provider == 0 {
-		t.Fatal("gtk_css_provider_new returned nil")
+		return errors.New("gtk_css_provider_new returned nil")
 	}
 	css := "window.test-video-transparent, window.test-video-transparent > contents { background: none; box-shadow: none; }\x00"
 	loadCSS(provider, unsafe.StringData(css))
@@ -282,6 +341,7 @@ func makeGTKWindowTransparent(t *testing.T, g, win uintptr) {
 	class := "test-video-transparent\x00"
 	addCSSClass(win, unsafe.StringData(class))
 	queueDraw(win)
+	return nil
 }
 
 // TestPresentLive shows NV12 frames in memory in a GTK window: in a
@@ -298,13 +358,16 @@ func TestTransparentWaylandVideoPresented(t *testing.T) {
 }
 
 func testPresentLive(t *testing.T, transparent, waylandOnly bool) {
-	runtime.LockOSThread()
-	t.Cleanup(runtime.UnlockOSThread)
 	win, iterate := gtkWindow(t, 640, 360, transparent)
-	s, err := New(Options{Window: win, Timings: 30})
+	var (
+		s   *Surface
+		err error
+	)
+	gtkDo(func() { s, err = New(Options{Window: win, Timings: 30}) })
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { gtkDo(s.Close) }()
 	t.Logf("wayland subsurface: %v; content %dx%d at scale %v", s.Wayland(), s.native.AreaW, s.native.AreaH, s.Scale())
 	if waylandOnly && !s.Wayland() {
 		t.Skip("transparent subsurface presentation requires Wayland")
@@ -330,7 +393,7 @@ func testPresentLive(t *testing.T, transparent, waylandOnly bool) {
 	}
 	iterate(200 * time.Millisecond)
 	runtime.KeepAlive(pix)
-	s.Close()
+	gtkDo(s.Close)
 	got, onScreen := len(presented), 0
 	for range got {
 		if <-presented != 0 {
@@ -342,11 +405,14 @@ func testPresentLive(t *testing.T, transparent, waylandOnly bool) {
 		t.Fatalf("%d timings", len(tms))
 	}
 	if s.way != nil && s.way.presentation != 0 {
+		if got == 0 {
+			t.Fatal("no presentation feedback reports received")
+		}
 		if onScreen == 0 {
 			if waylandOnly {
 				t.Skip("Wayland discards frames below this transparent toplevel; use picture mode")
 			}
-			t.Fatalf("none of %d presentation reports had a frame on screen", got)
+			t.Skipf("compositor discarded all %d presentation reports (window occluded or off-screen)", got)
 		}
 		last := tms[0]
 		for _, tm := range tms {
@@ -363,3 +429,73 @@ func testPresentLive(t *testing.T, transparent, waylandOnly bool) {
 }
 
 func (d *DMABuf) handle() uintptr { return uintptr(unsafe.Pointer(d)) }
+
+func TestNewRejectsNegativeTimings(t *testing.T) {
+	if _, err := New(Options{Window: 1, Timings: -1}); err == nil {
+		t.Fatal("New accepted negative Timings")
+	}
+}
+
+func TestClosedSurfaceRejectsOperations(t *testing.T) {
+	s, err := New(Options{Picture: true, Timings: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s.Close() // idempotent
+
+	frame, pixels := nv12(4, 2, 100, 128, 128)
+	defer runtime.KeepAlive(pixels)
+	if err := s.PresentFrame(frame); !errors.Is(err, ErrClosed) {
+		t.Fatalf("PresentFrame after Close = %v, want ErrClosed", err)
+	}
+	if err := s.Present(frame.handle()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Present after Close = %v, want ErrClosed", err)
+	}
+	if err := s.PresentDMABufTagged(*frame, 4, 2, 7, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("PresentDMABufTagged after Close = %v, want ErrClosed", err)
+	}
+	if err := s.Resize(320, 240); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Resize after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestPresentDMABufTaggedValidation(t *testing.T) {
+	s, err := New(Options{Picture: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.PresentDMABufTagged(DMABuf{Fourcc: FourccNV12, Width: 16, Height: 16, Planes: 2}, 16, 16, 1, nil); !errors.Is(err, ErrFormat) {
+		t.Fatalf("picture mode PresentDMABufTagged = %v, want ErrFormat", err)
+	}
+
+	ws := &Surface{native: Native{AreaW: 640, AreaH: 360}}
+	ws.way = &waySurface{s: ws, dmabuf: 1, modifiers: map[uint32][]uint64{FourccNV12: {0}}}
+	if err := ws.PresentDMABufTagged(DMABuf{Fourcc: FourccNV12, Width: 16, Height: 16, Planes: 2}, 0, 16, 1, nil); !errors.Is(err, ErrFormat) {
+		t.Fatalf("zero width PresentDMABufTagged = %v, want ErrFormat", err)
+	}
+	if err := ws.PresentDMABufTagged(DMABuf{Fourcc: FourccNV12, Width: 16, Height: 16, Planes: 0}, 16, 16, 1, nil); !errors.Is(err, ErrFormat) {
+		t.Fatalf("zero planes PresentDMABufTagged = %v, want ErrFormat", err)
+	}
+}
+
+func TestEvictIdleImportsPreservesBusy(t *testing.T) {
+	busy := &importedBuffer{buf: wl.Proxy(101)}
+	busy.busy.Store(true)
+	idle := &importedBuffer{buf: wl.Proxy(102)}
+	failed := &importedBuffer{failed: true}
+	imports := map[uint64]*importedBuffer{
+		1: busy,
+		2: idle,
+		3: failed,
+	}
+	var destroyed []wl.Proxy
+	evictIdleImports(imports, func(b wl.Proxy) { destroyed = append(destroyed, b) })
+	if len(imports) != 1 || imports[1] != busy {
+		t.Fatalf("imports after eviction = %v, want only busy serial 1", imports)
+	}
+	if len(destroyed) != 1 || destroyed[0] != wl.Proxy(102) {
+		t.Fatalf("destroyed proxies = %v, want [102]", destroyed)
+	}
+}

@@ -86,7 +86,7 @@ type Surface struct {
 	pic *pictureMode
 
 	presented atomic.Pointer[func(tag, submitted, presented int64)]
-	closed    bool
+	closed    atomic.Bool
 }
 
 // New makes a surface on a MyGo window: opts.Window is its GtkWindow*, as
@@ -94,13 +94,13 @@ type Surface struct {
 // window realized. Options.Adapter, Composite, Drawable10Bit and HDR10
 // are not used on Linux.
 func New(opts Options) (*Surface, error) {
+	if opts.Timings < 0 {
+		return nil, errors.New("gpusurface: negative timing capacity")
+	}
 	// Explicit picture mode uses only a MyGo Bitmap. Do not inspect a GTK
 	// window or load GTK 4: the host may use GTK 3 (MyGo v0.11.1), and loading
 	// both toolkits in one process corrupts their shared GType registry.
 	if opts.Picture {
-		if opts.Timings < 0 {
-			return nil, errors.New("gpusurface: negative timing capacity")
-		}
 		return &Surface{window: opts.Window, native: Native{Scale: 1}, pic: newPictureMode(opts.Redraw), timings: timings{recs: make([]Timing, opts.Timings)}}, nil
 	}
 	n, err := NativeOf(opts.Window)
@@ -147,6 +147,9 @@ func (s *Surface) Wayland() bool { return s.way != nil }
 // Layout reads the place of MyGo's content in the window again, after the
 // window changed size; Resize applies it. Call it on the main thread.
 func (s *Surface) Layout() {
+	if s.closed.Load() {
+		return
+	}
 	if s.pic != nil && s.native.Area == 0 {
 		return
 	}
@@ -186,6 +189,9 @@ func (s *Surface) Scale() float64 {
 // not used: the surface always fills the content. Call it from the
 // presenting thread.
 func (s *Surface) Resize(w, h int) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
 	if s.pic != nil && s.native.Area == 0 {
 		if w < 1 || h < 1 {
 			return ErrFormat
@@ -238,6 +244,9 @@ func (s *Surface) PresentFrame(d *DMABuf) error {
 }
 
 func (s *Surface) presentFrame(d *DMABuf, tag int64, forceRGB bool) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
 	submitted := Now()
 	rec := s.timings.start(submitted)
 	var err error
@@ -259,6 +268,14 @@ func (s *Surface) presentFrame(d *DMABuf, tag int64, forceRGB bool) error {
 // or the frame is dropped while the window has no allocated content. On
 // error, the caller retains ownership.
 func (s *Surface) PresentDMABuf(d DMABuf, width, height int, release func()) error {
+	return s.PresentDMABufTagged(d, width, height, 0, release)
+}
+
+// PresentDMABufTagged is PresentDMABuf with a tag delivered to OnPresented.
+func (s *Surface) PresentDMABufTagged(d DMABuf, width, height int, tag int64, release func()) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
 	if d.Planes < 1 || d.Planes > len(d.FDs) || !d.hasFDs() ||
 		width < 1 || height < 1 || width > d.Width || height > d.Height ||
 		release == nil {
@@ -272,16 +289,15 @@ func (s *Surface) PresentDMABuf(d DMABuf, width, height int, release func()) err
 	if !s.Accepts(d.Fourcc, d.Modifier) {
 		return fmt.Errorf("%w: compositor does not support %s modifier %#x", ErrFormat, fourccString(d.Fourcc), d.Modifier)
 	}
-	return s.way.presentOwned(&d, width, height, release)
+	return s.way.presentOwned(&d, width, height, tag, release)
 }
 
 // Close frees the surface. Call it on the main thread, once nothing
 // presents.
 func (s *Surface) Close() {
-	if s.closed {
+	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
-	s.closed = true
 	if s.way != nil {
 		s.way.close()
 	}

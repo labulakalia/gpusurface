@@ -50,8 +50,16 @@ func (s *Surface) ScreenSize() (w, h int) {
 // it; 0 when it states none.
 func (s *Surface) RefreshPeriod() time.Duration { return time.Duration(s.refresh.Load()) }
 
-// readRefresh keeps the window's screen's refresh period. Main thread.
+// readRefresh keeps the window's screen's refresh period and backing scale. Main thread.
 func (s *Surface) readRefresh() {
+	if s.window != 0 {
+		if scale := lib.msgFloat(s.window, objc.RegisterName("backingScaleFactor")); scale > 0 {
+			s.scale.Store(math.Float64bits(scale))
+			if s.layer != 0 {
+				lib.msgSetFloat(s.layer, objc.RegisterName("setContentsScale:"), scale)
+			}
+		}
+	}
 	screen := send(s.window, "screen")
 	if screen == 0 {
 		return
