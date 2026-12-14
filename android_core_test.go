@@ -317,3 +317,116 @@ func TestAndroidFailedSubmissionHasNoTiming(t *testing.T) {
 		t.Fatal("zero capacity timing grew")
 	}
 }
+
+func TestAndroidExtendedYUVFormats(t *testing.T) {
+	base := androidBufferDesc{Width: 1920, Height: 1080, Layers: 1, Usage: 1 << 8}
+	for _, format := range []uint32{0x11, 0x22, 0x23, 0x7fa30c06} {
+		d := base
+		d.Format = format
+		if err := validateAndroidBuffer(d, false); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("format %#x without DriverYUV: got %v, want ErrUnsupported", format, err)
+		}
+		if err := validateAndroidBuffer(d, true); err != nil {
+			t.Fatalf("format %#x with DriverYUV: got %v, want nil", format, err)
+		}
+	}
+	d := base
+	d.Format = 0x99
+	if err := validateAndroidBuffer(d, true); !errors.Is(err, ErrFormat) {
+		t.Fatalf("unknown format 0x99: got %v, want ErrFormat", err)
+	}
+}
+
+func TestAndroidDrainGLErrors(t *testing.T) {
+	if code, lost := androidDrainGLErrors(func() uint32 { return 0 }); code != 0 || lost {
+		t.Fatalf("empty queue: %#x %v", code, lost)
+	}
+	queue := []uint32{0x501, 0x502, 0}
+	idx := 0
+	code, lost := androidDrainGLErrors(func() uint32 {
+		v := queue[idx]
+		idx++
+		return v
+	})
+	if code != 0x501 || lost || idx != 3 {
+		t.Fatalf("multi-error drain: code=%#x lost=%v reads=%d", code, lost, idx)
+	}
+	queue = []uint32{0x501, 0x507, 0}
+	idx = 0
+	code, lost = androidDrainGLErrors(func() uint32 {
+		v := queue[idx]
+		idx++
+		return v
+	})
+	if code != 0x507 || !lost {
+		t.Fatalf("context lost drain: code=%#x lost=%v", code, lost)
+	}
+	calls := 0
+	code, lost = androidDrainGLErrors(func() uint32 {
+		calls++
+		return 0x502
+	})
+	if code != 0x502 || lost || calls != 32 {
+		t.Fatalf("stuck error cap: code=%#x lost=%v calls=%d", code, lost, calls)
+	}
+}
+
+type androidBlockingFake struct {
+	androidFake
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (n *androidBlockingFake) present(f HardwareBufferFrame) error {
+	close(n.entered)
+	<-n.release
+	return n.androidFake.present(f)
+}
+
+func TestAndroidNonBlockingSizeScaleAndOnPresented(t *testing.T) {
+	n := &androidBlockingFake{entered: make(chan struct{}), release: make(chan struct{})}
+	c := &androidCore{exec: newAndroidExecutor(), native: n, timings: &timings{recs: make([]Timing, 2)}, scale: 1}
+	t.Cleanup(c.close)
+	if err := c.attach(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.setScale(2.5); err != nil {
+		t.Fatal(err)
+	}
+	var gotTag int64
+	var cbCalls atomic.Int32
+	c.setOnPresented(func(tag, submitted, presented int64) {
+		gotTag = tag
+		cbCalls.Add(1)
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.presentTagged(HardwareBufferFrame{Buffer: 1, AcquireFenceFD: -1}, 77, func() int64 { return 123 })
+	}()
+	<-n.entered
+	// Size() and getScale() must not block while present() holds the executor.
+	if w, h := c.size(); w != 640 || h != 360 {
+		t.Fatalf("non-blocking size = %dx%d, want 640x360", w, h)
+	}
+	if sc := c.getScale(); sc != 2.5 {
+		t.Fatalf("non-blocking scale = %v, want 2.5", sc)
+	}
+	close(n.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if cbCalls.Load() != 1 || gotTag != 77 {
+		t.Fatalf("OnPresented calls=%d tag=%d", cbCalls.Load(), gotTag)
+	}
+	c.setOnPresented(nil)
+	n.entered = make(chan struct{})
+	n.release = make(chan struct{})
+	close(n.release)
+	if err := c.presentTagged(HardwareBufferFrame{Buffer: 1, AcquireFenceFD: -1}, 88, func() int64 { return 456 }); err != nil {
+		t.Fatal(err)
+	}
+	if cbCalls.Load() != 1 {
+		t.Fatalf("nil OnPresented did not clear handler (%d)", cbCalls.Load())
+	}
+}

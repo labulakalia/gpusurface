@@ -332,3 +332,37 @@ func TestIOSConcurrentSubmitResizeClose(t *testing.T) {
 		t.Fatalf("native close count=%d", n.closes)
 	}
 }
+
+func TestIOSOnPresentedAndNilClear(t *testing.T) {
+	c, n := iosFixture()
+	now := iosTestClock()
+	var gotTag, gotSub, gotPres int64
+	calls := 0
+	c.setOnPresented(func(tag, submitted, presented int64) {
+		calls++
+		gotTag, gotSub, gotPres = tag, submitted, presented
+	})
+	if err := c.presentTagged(42, iosIOSurface, 99, now); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || gotTag != 99 || gotSub == 0 || gotPres != 0 {
+		t.Fatalf("callback got calls=%d tag=%d sub=%d pres=%d", calls, gotTag, gotSub, gotPres)
+	}
+	// Failed submission must not trigger callback.
+	n.presentErr = errIOSBusy
+	if err := c.presentTagged(42, iosIOSurface, 100, now); !errors.Is(err, errIOSBusy) {
+		t.Fatalf("expected errIOSBusy, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("failed present invoked callback (%d)", calls)
+	}
+	// Passing nil clears handler without panicking.
+	n.presentErr = nil
+	c.setOnPresented(nil)
+	if err := c.presentTagged(42, iosIOSurface, 101, now); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("cleared callback was still invoked (%d)", calls)
+	}
+}

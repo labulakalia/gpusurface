@@ -5,6 +5,7 @@ package gpusurface
 import (
 	"errors"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -346,5 +347,81 @@ func TestAndroidNativeExecutorThread(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestAndroidNativeRebindErrorEvictsCache(t *testing.T) {
+	release, del, bind, getError := androidAPI.bufferRelease, androidAPI.deleteTextures, androidAPI.bindTexture, androidAPI.glError
+	defer func() {
+		androidAPI.bufferRelease, androidAPI.deleteTextures, androidAPI.bindTexture, androidAPI.glError = release, del, bind, getError
+	}()
+	released, deletedTex, destroyedImg := 0, 0, 0
+	androidAPI.bufferRelease = func(uintptr) { released++ }
+	androidAPI.deleteTextures = func(int32, *uint32) { deletedTex++ }
+	androidAPI.bindTexture = func(uint32, uint32) {}
+	androidAPI.glError = func() uint32 { return 0x502 }
+
+	n := &androidEGL{
+		cache:     []androidImport{{buffer: 11, image: 22, texture: 33}},
+		bindImage: func(uint32, uintptr) {},
+		destroyImage: func(uintptr, uintptr) uint32 {
+			destroyedImg++
+			return 1
+		},
+	}
+	if _, err := n.importBuffer(11); err == nil {
+		t.Fatal("rebind GL error ignored")
+	}
+	if len(n.cache) != 0 || released != 1 || deletedTex != 1 || destroyedImg != 1 {
+		t.Fatalf("poisoned entry not evicted cleanly: cache=%d rel=%d tex=%d img=%d", len(n.cache), released, deletedTex, destroyedImg)
+	}
+}
+
+func TestAndroidNativeWaitAcquireFencePreservesCallerFD(t *testing.T) {
+	var pipeFDs [2]int
+	if err := syscall.Pipe2(pipeFDs[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Close(pipeFDs[0])
+		_ = syscall.Close(pipeFDs[1])
+	}()
+
+	var createdFD int32
+	waited, destroyed := 0, 0
+	n := &androidEGL{
+		hasNativeFence: true,
+		createSync: func(_ uintptr, kind uint32, attrs *int32) uintptr {
+			if kind != androidEGLSyncNativeFence || attrs == nil {
+				return 0
+			}
+			a := unsafe.Slice(attrs, 3)
+			createdFD = a[1]
+			// Simulate EGL taking ownership of the duplicated fd.
+			_ = syscall.Close(int(createdFD))
+			return 99
+		},
+		waitSync: func(uintptr, uintptr, int32) int32 {
+			waited++
+			return 1
+		},
+		destroySync: func(uintptr, uintptr) uint32 {
+			destroyed++
+			return 1
+		},
+	}
+	if err := n.waitAcquireFence(pipeFDs[0]); err != nil {
+		t.Fatalf("waitAcquireFence: %v", err)
+	}
+	if createdFD == int32(pipeFDs[0]) || waited != 1 || destroyed != 1 {
+		t.Fatalf("native fence sync: dupFD=%d origFD=%d waited=%d destroyed=%d", createdFD, pipeFDs[0], waited, destroyed)
+	}
+	// Verify caller's original fd is still open and usable.
+	if _, err := syscall.Write(pipeFDs[1], []byte{1}); err != nil {
+		t.Fatalf("caller fd broken: %v", err)
+	}
+	buf := make([]byte, 1)
+	if nr, err := syscall.Read(pipeFDs[0], buf); err != nil || nr != 1 {
+		t.Fatalf("caller fd closed prematurely: n=%d err=%v", nr, err)
 	}
 }

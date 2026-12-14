@@ -19,6 +19,7 @@ var iosAPI struct {
 	once                                               sync.Once
 	err                                                error
 	handles                                            map[string]uintptr
+	msgSend                                            uintptr
 	viewClass                                          objc.Class
 	mainThread                                         func() int32
 	clock                                              func() uint64
@@ -51,6 +52,54 @@ var iosAPI struct {
 	texture                                            func(uintptr) uintptr
 	flush                                              func(uintptr, uintptr)
 	colorSpace                                         func(uintptr) uintptr
+
+	// Pre-resolved framework constants (0 when unavailable on an older OS).
+	constSRGB           uintptr
+	constYCbCrMatrixKey uintptr
+	constMatrix601      uintptr
+	constMatrix709      uintptr
+	constTransferKey    uintptr
+	constTransferPQ     uintptr
+	constTransferHLG    uintptr
+	constMetalCompatKey uintptr
+	notifyConstants     map[string]uintptr
+
+	// Cached ObjC classes and selectors for hot-path calls.
+	clsRenderPassDescriptor uintptr
+	clsNSDictionary         uintptr
+	clsNSNumber             uintptr
+	clsCATransaction        uintptr
+	clsUIApplication        uintptr
+
+	selRetain                   objc.SEL
+	selRelease                  objc.SEL
+	selNextDrawable             objc.SEL
+	selCommandBuffer            objc.SEL
+	selRenderPassDescriptor     objc.SEL
+	selColorAttachments         objc.SEL
+	selObjectAtIndexedSubscript objc.SEL
+	selTexture                  objc.SEL
+	selWidth                    objc.SEL
+	selHeight                   objc.SEL
+	selSetTexture               objc.SEL
+	selSetLoadAction            objc.SEL
+	selSetStoreAction           objc.SEL
+	selSetClearColor            objc.SEL
+	selRenderCommandEncoder     objc.SEL
+	selSetRenderPipelineState   objc.SEL
+	selSetVertexBytes           objc.SEL
+	selSetFragmentBytes         objc.SEL
+	selSetFragmentTexture       objc.SEL
+	selDrawPrimitives           objc.SEL
+	selEndEncoding              objc.SEL
+	selAddCompletedHandler      objc.SEL
+	selPresentDrawable          objc.SEL
+	selCommit                   objc.SEL
+	selStatus                   objc.SEL
+	selBounds                   objc.SEL
+	selSetFrame                 objc.SEL
+	selSetContentsScale         objc.SEL
+	selSetDrawableSize          objc.SEL
 }
 
 type iosSuper struct {
@@ -61,19 +110,45 @@ type iosSuper struct {
 func iosSend(object uintptr, selector string, args ...any) uintptr {
 	return uintptr(objc.ID(object).Send(objc.RegisterName(selector), args...))
 }
+func iosMsg(obj uintptr, sel objc.SEL) uintptr {
+	r, _, _ := purego.SyscallN(iosAPI.msgSend, obj, uintptr(sel))
+	return r
+}
+func iosMsg1(obj uintptr, sel objc.SEL, a uintptr) uintptr {
+	r, _, _ := purego.SyscallN(iosAPI.msgSend, obj, uintptr(sel), a)
+	return r
+}
+func iosMsg2(obj uintptr, sel objc.SEL, a, b uintptr) uintptr {
+	r, _, _ := purego.SyscallN(iosAPI.msgSend, obj, uintptr(sel), a, b)
+	return r
+}
+func iosMsg3(obj uintptr, sel objc.SEL, a, b, c uintptr) uintptr {
+	r, _, _ := purego.SyscallN(iosAPI.msgSend, obj, uintptr(sel), a, b, c)
+	return r
+}
 func iosClass(name string) uintptr { return uintptr(objc.GetClass(name)) }
 func iosRelease(object uintptr) {
 	if object != 0 {
-		iosSend(object, "release")
+		iosMsg(object, iosAPI.selRelease)
 	}
 }
 func iosString(s string) uintptr { return iosSend(iosClass("NSString"), "stringWithUTF8String:", s) }
-func iosConstant(framework, name string) uintptr {
-	p, err := purego.Dlsym(iosAPI.handles[framework], name)
-	if err != nil {
-		panic(err)
+func iosLookupConstant(framework, name string) (uintptr, bool) {
+	h := iosAPI.handles[framework]
+	if h == 0 {
+		return 0, false
 	}
-	return *(*uintptr)(unsafe.Pointer(p))
+	p, err := purego.Dlsym(h, name)
+	if err != nil || p == 0 {
+		return 0, false
+	}
+	return *(*uintptr)(unsafe.Pointer(p)), true
+}
+func iosConstant(framework, name string) uintptr {
+	if v, ok := iosLookupConstant(framework, name); ok {
+		return v
+	}
+	panic(fmt.Sprintf("gpusurface: missing %s constant %s", framework, name))
 }
 
 func loadIOS() error {
@@ -149,6 +224,63 @@ func loadIOS() error {
 		bind(&iosAPI.texture, "CoreVideo", "CVMetalTextureGetTexture")
 		bind(&iosAPI.flush, "CoreVideo", "CVMetalTextureCacheFlush")
 		bind(&iosAPI.colorSpace, "CoreGraphics", "CGColorSpaceCreateWithName")
+		iosAPI.msgSend, err = purego.Dlsym(iosAPI.handles["objc"], "objc_msgSend")
+		if err != nil {
+			panic(err)
+		}
+		iosAPI.constSRGB, _ = iosLookupConstant("CoreGraphics", "kCGColorSpaceSRGB")
+		iosAPI.constYCbCrMatrixKey, _ = iosLookupConstant("CoreVideo", "kCVImageBufferYCbCrMatrixKey")
+		iosAPI.constMatrix601, _ = iosLookupConstant("CoreVideo", "kCVImageBufferYCbCrMatrix_ITU_R_601_4")
+		iosAPI.constMatrix709, _ = iosLookupConstant("CoreVideo", "kCVImageBufferYCbCrMatrix_ITU_R_709_2")
+		iosAPI.constTransferKey, _ = iosLookupConstant("CoreVideo", "kCVImageBufferTransferFunctionKey")
+		iosAPI.constTransferPQ, _ = iosLookupConstant("CoreVideo", "kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ")
+		iosAPI.constTransferHLG, _ = iosLookupConstant("CoreVideo", "kCVImageBufferTransferFunction_ITU_R_2100_HLG")
+		iosAPI.constMetalCompatKey, _ = iosLookupConstant("CoreVideo", "kCVPixelBufferMetalCompatibilityKey")
+		iosAPI.notifyConstants = make(map[string]uintptr)
+		for _, name := range []string{
+			"UIApplicationDidBecomeActiveNotification", "UIApplicationWillResignActiveNotification",
+			"UIApplicationDidEnterBackgroundNotification", "UIApplicationWillEnterForegroundNotification",
+			"UISceneDidActivateNotification", "UISceneWillDeactivateNotification",
+			"UISceneDidEnterBackgroundNotification", "UISceneWillEnterForegroundNotification",
+		} {
+			if c, ok := iosLookupConstant("UIKit", name); ok && c != 0 {
+				iosAPI.notifyConstants[name] = c
+			}
+		}
+		iosAPI.clsRenderPassDescriptor = iosClass("MTLRenderPassDescriptor")
+		iosAPI.clsNSDictionary = iosClass("NSDictionary")
+		iosAPI.clsNSNumber = iosClass("NSNumber")
+		iosAPI.clsCATransaction = iosClass("CATransaction")
+		iosAPI.clsUIApplication = iosClass("UIApplication")
+		iosAPI.selRetain = objc.RegisterName("retain")
+		iosAPI.selRelease = objc.RegisterName("release")
+		iosAPI.selNextDrawable = objc.RegisterName("nextDrawable")
+		iosAPI.selCommandBuffer = objc.RegisterName("commandBuffer")
+		iosAPI.selRenderPassDescriptor = objc.RegisterName("renderPassDescriptor")
+		iosAPI.selColorAttachments = objc.RegisterName("colorAttachments")
+		iosAPI.selObjectAtIndexedSubscript = objc.RegisterName("objectAtIndexedSubscript:")
+		iosAPI.selTexture = objc.RegisterName("texture")
+		iosAPI.selWidth = objc.RegisterName("width")
+		iosAPI.selHeight = objc.RegisterName("height")
+		iosAPI.selSetTexture = objc.RegisterName("setTexture:")
+		iosAPI.selSetLoadAction = objc.RegisterName("setLoadAction:")
+		iosAPI.selSetStoreAction = objc.RegisterName("setStoreAction:")
+		iosAPI.selSetClearColor = objc.RegisterName("setClearColor:")
+		iosAPI.selRenderCommandEncoder = objc.RegisterName("renderCommandEncoderWithDescriptor:")
+		iosAPI.selSetRenderPipelineState = objc.RegisterName("setRenderPipelineState:")
+		iosAPI.selSetVertexBytes = objc.RegisterName("setVertexBytes:length:atIndex:")
+		iosAPI.selSetFragmentBytes = objc.RegisterName("setFragmentBytes:length:atIndex:")
+		iosAPI.selSetFragmentTexture = objc.RegisterName("setFragmentTexture:atIndex:")
+		iosAPI.selDrawPrimitives = objc.RegisterName("drawPrimitives:vertexStart:vertexCount:")
+		iosAPI.selEndEncoding = objc.RegisterName("endEncoding")
+		iosAPI.selAddCompletedHandler = objc.RegisterName("addCompletedHandler:")
+		iosAPI.selPresentDrawable = objc.RegisterName("presentDrawable:")
+		iosAPI.selCommit = objc.RegisterName("commit")
+		iosAPI.selStatus = objc.RegisterName("status")
+		iosAPI.selBounds = objc.RegisterName("bounds")
+		iosAPI.selSetFrame = objc.RegisterName("setFrame:")
+		iosAPI.selSetContentsScale = objc.RegisterName("setContentsScale:")
+		iosAPI.selSetDrawableSize = objc.RegisterName("setDrawableSize:")
 		iosAPI.viewClass, err = objc.RegisterClass("GPUSurfacePureGoVideoView", objc.GetClass("UIView"), nil, nil, []objc.MethodDef{
 			{Cmd: objc.RegisterName("layoutSubviews"), Fn: iosViewLayout},
 			{Cmd: objc.RegisterName("didMoveToWindow"), Fn: iosViewLayout},

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -108,10 +109,19 @@ type iosNative interface {
 }
 
 type iosCore struct {
-	mu      sync.Mutex
-	native  iosNative
-	timings *timings
-	closed  bool
+	mu          sync.Mutex
+	native      iosNative
+	timings     *timings
+	closed      bool
+	onPresented atomic.Pointer[func(tag, submitted, presented int64)]
+}
+
+func (c *iosCore) setOnPresented(f func(tag, submitted, presented int64)) {
+	if f == nil {
+		c.onPresented.Store(nil)
+		return
+	}
+	c.onPresented.Store(&f)
 }
 
 func validateIOSOptions(opts Options) error {
@@ -128,34 +138,48 @@ func validateIOSOptions(opts Options) error {
 }
 
 func (c *iosCore) present(frame uintptr, kind iosInput, now func() int64) error {
+	return c.presentTagged(frame, kind, 0, now)
+}
+
+func (c *iosCore) presentTagged(frame uintptr, kind iosInput, tag int64, now func() int64) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return errIOSClosed
 	}
 	if frame == 0 {
+		c.mu.Unlock()
 		return ErrFormat
 	}
 	submitted := now()
 	target := c.native.target()
 	if !target.ready {
+		c.mu.Unlock()
 		return errIOSNotReady
 	}
 	f, err := c.native.frameInfo(frame, kind)
 	if err != nil {
+		c.mu.Unlock()
 		return err
 	}
 	u, err := iosFrameUniforms(f, target)
 	if err != nil {
+		c.mu.Unlock()
 		return err
 	}
 	if err := c.native.present(frame, kind, u, target); err != nil {
+		c.mu.Unlock()
 		return err
 	}
 	if i := c.timings.start(submitted); i >= 0 {
 		c.timings.recs[i].Encoded = now()
 		// No true screen timestamp is exposed by this initial bridge.
 		c.timings.resolve(i, 0)
+	}
+	cb := c.onPresented.Load()
+	c.mu.Unlock()
+	if cb != nil {
+		(*cb)(tag, submitted, 0)
 	}
 	return nil
 }

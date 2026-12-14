@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -45,10 +46,12 @@ func validateAndroidBuffer(d androidBufferDesc, driverYUV bool) error {
 	if d.Usage&(1<<8) == 0 || d.Usage&(1<<14) != 0 {
 		return fmt.Errorf("%w: Android buffer must be GPU sampled and unprotected", ErrUnsupported)
 	}
-	switch d.Format {
-	case 1, 2:
+	switch {
+	case d.Format == 1 || d.Format == 2:
 		return nil // RGBA8 / RGBX8
-	case 0x23:
+	case d.Format == 0x23 || d.Format == 0x11 || d.Format == 0x22 || d.Format >= 0x7f000000:
+		// YUV_420_888 (0x23), YCrCb_420_SP / NV21 (0x11), IMPLEMENTATION_DEFINED (0x22),
+		// and vendor hardware-decoder private YUV formats (>= 0x7f000000).
 		if driverYUV {
 			return nil
 		}
@@ -126,18 +129,43 @@ type androidNative interface {
 	close()
 }
 type androidCore struct {
-	exec    *androidExecutor
-	native  androidNative
-	timings *timings
-	scale   float64 // accessed only on the executor
+	exec        *androidExecutor
+	native      androidNative
+	timings     *timings
+	scale       float64 // accessed only on the executor
+	cachedSize  atomic.Uint64
+	cachedScale atomic.Uint64
+	closed      atomic.Bool
+	onPresented atomic.Pointer[func(tag, submitted, presented int64)]
+}
+
+func (c *androidCore) setOnPresented(f func(tag, submitted, presented int64)) {
+	if f == nil {
+		c.onPresented.Store(nil)
+		return
+	}
+	c.onPresented.Store(&f)
+}
+
+func (c *androidCore) storeSize(w, h int) {
+	if w > 0 && h > 0 {
+		c.cachedSize.Store(uint64(uint32(w))<<32 | uint64(uint32(h)))
+	} else {
+		c.cachedSize.Store(0)
+	}
 }
 
 func (c *androidCore) present(f HardwareBufferFrame, now func() int64) error {
-	return c.exec.call(func() error {
+	return c.presentTagged(f, 0, now)
+}
+
+func (c *androidCore) presentTagged(f HardwareBufferFrame, tag int64, now func() int64) error {
+	var submitted int64
+	err := c.exec.call(func() error {
 		if f.Buffer == 0 || f.AcquireFenceFD < -1 || int64(f.AcquireFenceFD) > math.MaxInt32 {
 			return ErrFormat
 		}
-		submitted := now()
+		submitted = now()
 		if err := c.native.present(f); err != nil {
 			return err
 		}
@@ -147,13 +175,29 @@ func (c *androidCore) present(f HardwareBufferFrame, now func() int64) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if cb := c.onPresented.Load(); cb != nil {
+		(*cb)(tag, submitted, 0)
+	}
+	return nil
 }
 func (c *androidCore) attach(window uintptr) error {
 	return c.exec.call(func() error {
 		if window == 0 {
 			return ErrFormat
 		}
-		return c.native.attach(window)
+		if err := c.native.attach(window); err != nil {
+			c.storeSize(0, 0)
+			return err
+		}
+		if w, h, err := c.native.size(); err == nil {
+			c.storeSize(w, h)
+		} else {
+			c.storeSize(0, 0)
+		}
+		return nil
 	})
 }
 func (c *androidCore) resize(w, h int) error {
@@ -161,29 +205,79 @@ func (c *androidCore) resize(w, h int) error {
 		if w < 1 || h < 1 || w > 32768 || h > 32768 {
 			return ErrFormat
 		}
-		return c.native.resize(w, h)
+		if err := c.native.resize(w, h); err != nil {
+			return err
+		}
+		if cw, ch, err := c.native.size(); err == nil {
+			c.storeSize(cw, ch)
+		} else {
+			c.storeSize(w, h)
+		}
+		return nil
 	})
 }
 func (c *androidCore) size() (w, h int) {
-	_ = c.exec.call(func() error { var err error; w, h, err = c.native.size(); return err })
-	return
+	if c.closed.Load() {
+		return 0, 0
+	}
+	v := c.cachedSize.Load()
+	return int(v >> 32), int(uint32(v))
 }
 func (c *androidCore) setScale(v float64) error {
 	return c.exec.call(func() error {
 		if !androidScale(v) {
 			return ErrFormat
 		}
-		c.scale = v
+		c.cachedScale.Store(math.Float64bits(v))
 		return nil
 	})
 }
 func (c *androidCore) getScale() float64 {
-	v := 1.0
-	_ = c.exec.call(func() error { v = c.scale; return nil })
-	return v
+	if c.closed.Load() {
+		return 1
+	}
+	if bits := c.cachedScale.Load(); bits != 0 {
+		return math.Float64frombits(bits)
+	}
+	if androidScale(c.scale) {
+		return c.scale
+	}
+	return 1
 }
-func (c *androidCore) detach() { _ = c.exec.call(func() error { c.native.detach(); return nil }) }
-func (c *androidCore) close()  { c.exec.close(c.native.close) }
+func (c *androidCore) detach() {
+	_ = c.exec.call(func() error {
+		c.native.detach()
+		c.storeSize(0, 0)
+		return nil
+	})
+}
+func (c *androidCore) close() {
+	c.exec.close(func() {
+		c.closed.Store(true)
+		c.storeSize(0, 0)
+		c.cachedScale.Store(0)
+		c.native.close()
+	})
+}
+
+// androidDrainGLErrors drains up to 32 queued GL errors so a previous error
+// never bleeds into a later frame. Returns the first error code and whether
+// GL_CONTEXT_LOST (0x507) was observed.
+func androidDrainGLErrors(getError func() uint32) (first uint32, contextLost bool) {
+	for range 32 {
+		code := getError()
+		if code == 0 {
+			break
+		}
+		if code == 0x507 {
+			return code, true
+		}
+		if first == 0 {
+			first = code
+		}
+	}
+	return first, false
+}
 
 func androidExtension(list, name string) bool {
 	for _, token := range strings.Fields(list) {

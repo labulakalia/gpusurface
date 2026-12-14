@@ -5,6 +5,7 @@ package gpusurface
 import (
 	"errors"
 	"runtime"
+	"time"
 )
 
 // ErrNotReady reports a detached, inactive, zero-sized, or unavailable iOS target.
@@ -55,7 +56,27 @@ func New(opts Options) (*Surface, error) {
 // can import them. Raw IOSurface YUV uses BT.709; use PresentPixelBuffer to
 // preserve a Core Video BT.601/BT.709 matrix attachment.
 func (s *Surface) Present(surface uintptr) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
 	return s.core.present(surface, iosIOSurface, Now)
+}
+
+// PresentTagged is Present with a tag delivered to the OnPresented handler.
+func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
+	return s.core.presentTagged(surface, iosIOSurface, tag, Now)
+}
+
+// OnPresented sets f to be called for each successfully submitted frame.
+// Passing nil clears the handler.
+func (s *Surface) OnPresented(f func(tag, submitted, presented int64)) {
+	if s == nil || s.core == nil {
+		return
+	}
+	s.core.setOnPresented(f)
 }
 
 // PresentPixelBuffer presents a CVPixelBufferRef without downloading pixels.
@@ -66,6 +87,9 @@ func (s *Surface) Present(surface uintptr) error {
 // the input while the GPU is reading it. CVPixelBuffer pools must respect the
 // retained reference before reusing storage.
 func (s *Surface) PresentPixelBuffer(buffer uintptr) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
 	return s.core.present(buffer, iosPixelBuffer, Now)
 }
 
@@ -73,6 +97,9 @@ func (s *Surface) PresentPixelBuffer(buffer uintptr) error {
 // to follow its container's bounds. Subsequent UIKit layouts update the size
 // to bounds multiplied by the current screen scale.
 func (s *Surface) Resize(w, h int) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := iosMainThread(); err != nil {
@@ -82,16 +109,27 @@ func (s *Surface) Resize(w, h int) error {
 }
 
 func (s *Surface) Size() (w, h int) {
+	if s == nil || s.core == nil {
+		return 0, 0
+	}
 	t := s.core.target()
 	return t.width, t.height
 }
 
 // Scale returns the current screen's pixels per UIKit point.
-func (s *Surface) Scale() float64 { return s.core.target().scale }
+func (s *Surface) Scale() float64 {
+	if s == nil || s.core == nil {
+		return 1
+	}
+	return s.core.target().scale
+}
 
 // Attach moves the existing video view to a new UIView* container. Metal
 // resources remain alive. This also reattaches a surface after Detach.
 func (s *Surface) Attach(view uintptr) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := iosMainThread(); err != nil {
@@ -103,6 +141,9 @@ func (s *Surface) Attach(view uintptr) error {
 // Detach removes the video view without destroying its GPU resources. Call
 // on the main thread. Present returns ErrNotReady until a valid Attach.
 func (s *Surface) Detach() {
+	if s == nil || s.core == nil {
+		return
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := iosMainThread(); err != nil {
@@ -116,6 +157,9 @@ func (s *Surface) Detach() {
 // by submitted work. It is idempotent and must run on the main thread; it does
 // not wait for a display callback or block the main thread on the GPU.
 func (s *Surface) Close() {
+	if s == nil || s.core == nil {
+		return
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := iosMainThread(); err != nil {
@@ -132,22 +176,30 @@ func (s *Surface) Device() uintptr { return s.iosHandle(false) }
 func (s *Surface) Queue() uintptr  { return s.iosHandle(true) }
 
 func (s *Surface) iosHandle(queue bool) uintptr {
+	if s == nil || s.core == nil {
+		return 0
+	}
 	s.core.mu.Lock()
 	defer s.core.mu.Unlock()
 	if s.core.closed {
 		return 0
 	}
-	n := s.core.native.(*iosMetal)
+	n, ok := s.core.native.(*iosMetal)
+	if !ok || n == nil {
+		return 0
+	}
 	if queue {
 		return n.queue
 	}
 	return n.device
 }
 
+var iosClockFallbackStart = time.Now()
+
 // Now reads the monotonic host clock, in nanoseconds.
 func Now() int64 {
 	if err := loadIOS(); err != nil {
-		panic(err)
+		return time.Since(iosClockFallbackStart).Nanoseconds()
 	}
 	return int64(iosAPI.clock())
 }

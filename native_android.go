@@ -6,14 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"syscall"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
 
 const (
-	androidEGLNone         = 0x3038
-	androidExternalTexture = 0x8d65
+	androidEGLNone            = 0x3038
+	androidExternalTexture    = 0x8d65
+	androidEGLSyncFence       = 0x30f9 // EGL_SYNC_FENCE_KHR
+	androidEGLSyncNativeFence = 0x3144 // EGL_SYNC_NATIVE_FENCE_ANDROID
+	androidEGLSyncNativeFD    = 0x3145 // EGL_SYNC_NATIVE_FENCE_FD_ANDROID
+	androidEGLSyncFlushBit    = 0x0001 // EGL_SYNC_FLUSH_COMMANDS_BIT_KHR
+	androidEGLSyncSatisfied   = 0x30f6 // EGL_CONDITION_SATISFIED_KHR
 )
 const androidVertexShader = `attribute vec2 position;
 uniform vec4 fit;
@@ -44,6 +50,11 @@ type androidEGL struct {
 	createImage                       func(uintptr, uintptr, uint32, uintptr, *int32) uintptr
 	destroyImage                      func(uintptr, uintptr) uint32
 	bindImage                         func(uint32, uintptr)
+	createSync                        func(uintptr, uint32, *int32) uintptr
+	destroySync                       func(uintptr, uintptr) uint32
+	waitSync                          func(uintptr, uintptr, int32) int32
+	clientWaitSync                    func(uintptr, uintptr, int32, uint64) int32
+	hasNativeFence                    bool
 }
 
 func (n *androidEGL) eglFailure(operation string) error {
@@ -60,13 +71,13 @@ func (n *androidEGL) eglFailure(operation string) error {
 	}
 }
 func (n *androidEGL) glFailure(operation string) error {
-	code := androidAPI.glError()
-	if code == 0 {
-		return nil
-	}
-	if code == 0x507 {
+	code, lost := androidDrainGLErrors(androidAPI.glError)
+	if lost {
 		n.broken = errAndroidContextLost
 		return n.broken
+	}
+	if code == 0 {
+		return nil
 	}
 	return fmt.Errorf("gpusurface: %s: GL 0x%x", operation, code)
 }
@@ -107,6 +118,21 @@ func (n *androidEGL) attach(window uintptr) (err error) {
 			return fmt.Errorf("%w: %s", ErrUnsupported, entry.name)
 		}
 		purego.RegisterFunc(entry.dst, p)
+	}
+	// Optional EGL fence sync extensions avoid per-frame glFinish stalls and
+	// allow GPU-side waiting on incoming acquire fences.
+	if androidExtension(extensions, "EGL_KHR_fence_sync") {
+		if pCreate, pDestroy, pClientWait := androidAPI.proc("eglCreateSyncKHR"), androidAPI.proc("eglDestroySyncKHR"), androidAPI.proc("eglClientWaitSyncKHR"); pCreate != 0 && pDestroy != 0 && pClientWait != 0 {
+			purego.RegisterFunc(&n.createSync, pCreate)
+			purego.RegisterFunc(&n.destroySync, pDestroy)
+			purego.RegisterFunc(&n.clientWaitSync, pClientWait)
+			if androidExtension(extensions, "EGL_ANDROID_native_fence_sync") && androidExtension(extensions, "EGL_KHR_wait_sync") {
+				if pWait := androidAPI.proc("eglWaitSyncKHR"); pWait != 0 {
+					purego.RegisterFunc(&n.waitSync, pWait)
+					n.hasNativeFence = true
+				}
+			}
+		}
 	}
 	if androidAPI.bindAPI(0x30a0) == 0 {
 		return n.eglFailure("bind GLES API")
@@ -279,16 +305,25 @@ func (n *androidEGL) detach() {
 	n.window, n.display, n.context, n.surface = 0, 0, 0, 0
 	n.program = 0
 	n.vertexBuffer = 0
+	n.createSync, n.destroySync, n.waitSync, n.clientWaitSync = nil, nil, nil, nil
+	n.hasNativeFence = false
 	n.broken = nil
 }
 func (n *androidEGL) close() { n.detach() }
 func (n *androidEGL) importBuffer(buffer uintptr) (androidImport, error) {
-	for _, f := range n.cache {
+	for i, f := range n.cache {
 		if f.buffer == buffer {
 			androidAPI.bindTexture(androidExternalTexture, f.texture)
 			// Rebind on every submission so external sampling sees producer updates.
 			n.bindImage(androidExternalTexture, f.image)
-			return f, n.glFailure("rebind EGL image")
+			if err := n.glFailure("rebind EGL image"); err != nil {
+				// Evict poisoned entry rather than failing every subsequent frame.
+				n.cache = append(n.cache[:i], n.cache[i+1:]...)
+				n.releaseImport(f, true)
+				return androidImport{}, err
+			}
+			promoteLRU(n.cache, i)
+			return f, nil
 		}
 	}
 	f := androidImport{buffer: buffer}
@@ -327,25 +362,58 @@ func (n *androidEGL) importBuffer(buffer uintptr) (androidImport, error) {
 	if err := n.glFailure("import AHardwareBuffer"); err != nil {
 		return f, err
 	}
-	if len(n.cache) >= 16 {
-		n.releaseImport(n.cache[0], true)
-		n.cache = n.cache[1:]
-	}
+	n.cache = evictLRU(n.cache, 16, func(old androidImport) {
+		n.releaseImport(old, true)
+	})
 	n.cache = append(n.cache, f)
 	success = true
 	return f, nil
+}
+func androidPollFence(fd int32) error {
+	pfd := androidPollFD{FD: fd, Events: 1}
+	ts := syscall.Timespec{}
+	for {
+		pfd.Revents = 0
+		r, _, errno := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return androidFenceResult(-1, pfd.Revents)
+		}
+		return androidFenceResult(int32(r), pfd.Revents)
+	}
+}
+func (n *androidEGL) waitAcquireFence(fd int) error {
+	if fd < 0 {
+		return nil
+	}
+	if n.hasNativeFence && n.createSync != nil && n.destroySync != nil && n.waitSync != nil {
+		// Duplicate the borrowed fd because EGL_SYNC_NATIVE_FENCE_ANDROID takes
+		// ownership of the fd passed to eglCreateSyncKHR.
+		dupFD, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, 0)
+		if errno == 0 {
+			attrs := [3]int32{androidEGLSyncNativeFD, int32(dupFD), androidEGLNone}
+			if sync := n.createSync(n.display, androidEGLSyncNativeFence, &attrs[0]); sync != 0 {
+				waitOK := n.waitSync(n.display, sync, 0) != 0
+				n.destroySync(n.display, sync)
+				if waitOK {
+					return nil
+				}
+			} else {
+				_ = syscall.Close(int(dupFD))
+			}
+		}
+	}
+	return androidPollFence(int32(fd))
 }
 func (n *androidEGL) present(frame HardwareBufferFrame) error {
 	w, h, err := n.size()
 	if err != nil {
 		return err
 	}
-	if frame.AcquireFenceFD >= 0 {
-		fd := androidPollFD{FD: int32(frame.AcquireFenceFD), Events: 1}
-		result := androidAPI.poll(&fd, 1, 0)
-		if err := androidFenceResult(result, fd.Revents); err != nil {
-			return err
-		}
+	if err := n.waitAcquireFence(frame.AcquireFenceFD); err != nil {
+		return err
 	}
 	var desc androidBufferDesc
 	androidAPI.describe(frame.Buffer, &desc)
@@ -356,22 +424,38 @@ func (n *androidEGL) present(frame HardwareBufferFrame) error {
 	if _, err := n.importBuffer(frame.Buffer); err != nil {
 		return err
 	}
-	fit, _ := fitRect(uintptr(desc.Width), uintptr(desc.Height), uintptr(w), uintptr(h))
+	fit, bars := fitRect(uintptr(desc.Width), uintptr(desc.Height), uintptr(w), uintptr(h))
 	androidAPI.viewport(0, 0, int32(w), int32(h))
-	androidAPI.clearColor(0, 0, 0, 1)
-	androidAPI.clear(0x4000)
+	if bars {
+		androidAPI.clearColor(0, 0, 0, 1)
+		androidAPI.clear(0x4000)
+	}
 	androidAPI.useProgram(n.program)
 	androidAPI.uniform4f(n.fit, fit[0], fit[1], fit[2], fit[3])
 	androidAPI.bindBuffer(0x8892, n.vertexBuffer)
 	androidAPI.enableAttribute(0)
 	androidAPI.attributePointer(0, 2, 0x1406, 0, 0, nil)
 	androidAPI.draw(5, 0, 4)
-	// Always finish before returning (including draw/swap errors). This holds
-	// the producer's borrowed lease until GL stops reading the source. No pixel
-	// readback or CPU YUV conversion occurs; glFinish waits for GPU execution.
-	androidAPI.finish()
+	var drawSync uintptr
+	if n.createSync != nil && n.clientWaitSync != nil && n.destroySync != nil {
+		drawSync = n.createSync(n.display, androidEGLSyncFence, nil)
+	}
 	androidAPI.disableAttribute(0)
-	androidAPI.attributePointer(0, 2, 0x1406, 0, 0, nil)
+	// Ensure GPU reading of the borrowed AHardwareBuffer has completed before
+	// returning (even on error) so the producer may safely reuse its buffer.
+	// Placing the wait after eglSwapBuffers lets SurfaceFlinger begin compositing
+	// immediately instead of stalling the pipeline with glFinish before swap.
+	defer func() {
+		if drawSync != 0 {
+			const fiveSeconds = 5_000_000_000
+			status := n.clientWaitSync(n.display, drawSync, androidEGLSyncFlushBit, fiveSeconds)
+			n.destroySync(n.display, drawSync)
+			if status == androidEGLSyncSatisfied {
+				return
+			}
+		}
+		androidAPI.finish()
+	}()
 	if err := n.glFailure("draw video"); err != nil {
 		return err
 	}

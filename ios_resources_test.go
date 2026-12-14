@@ -111,3 +111,28 @@ func TestIOSFlightsConcurrentReservation(t *testing.T) {
 		t.Fatal("slots leaked after concurrent completion")
 	}
 }
+
+func TestLRUPromotionAndEviction(t *testing.T) {
+	items := []int{1, 2, 3, 4}
+	promoteLRU(items, 0) // 1 becomes MRU -> [2, 3, 4, 1]
+	want := []int{2, 3, 4, 1}
+	for i := range want {
+		if items[i] != want[i] {
+			t.Fatalf("after promoteLRU(0): %v, want %v", items, want)
+		}
+	}
+	// Boundary indices must not panic or alter order.
+	promoteLRU(items, -1)
+	promoteLRU(items, len(items)-1)
+	promoteLRU(items, len(items))
+
+	var evicted []int
+	items = evictLRU(items, 3, func(v int) { evicted = append(evicted, v) })
+	// Keeps length < 3 (so 2 items left: [4, 1]), evicting 2 and 3.
+	if len(evicted) != 2 || evicted[0] != 2 || evicted[1] != 3 {
+		t.Fatalf("evicted = %v, want [2 3]", evicted)
+	}
+	if len(items) != 2 || items[0] != 4 || items[1] != 1 {
+		t.Fatalf("remaining = %v, want [4 1]", items)
+	}
+}
