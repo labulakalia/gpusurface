@@ -46,11 +46,11 @@ err = video.PresentHardwareBuffer(gpusurface.HardwareBufferFrame{
 
 不把 YUV 当成连续 NV12 内存，不访问其 CPU 平面。外部纹理由驱动转换成 RGB，shader 不再施加第二次矩阵。AHardwareBuffer 句柄没有足以选择所有色彩语义的附件，且 EGL_NATIVE_BUFFER_ANDROID 忽略除 IMAGE_PRESERVED 外的导入属性；不能将 DMA-BUF 的 YUV hints 套用于此路径。因此首版不承诺显式 BT.601/709 或全/视频范围控制。调用方仅在目标设备验证颜色后启用 DriverYUV，不能将所有硬解 YUV 都当成已验证支持。RGB 输入按 SDR 内容处理，输入 alpha 被忽略，输出不透明。
 
-输入 handle 和 acquire fence 都是借用。调用方须在整个调用期间保持有效引用和生产者租约，包含 AImageReader 的 AImage；只 acquire AHardwareBuffer 并不能阻止上游覆写。输入有未完成写入时提供 sync fence；库使用零超时 poll，不就绪返回 `ErrNotReady`，无效 fd/失败 fence 返回错误，绝不关闭或接管该 fd。无 fence 时必须显式使用 -1；结构体默认值 0 表示检查 fd 0。
+输入 handle 和 acquire fence 都是借用。调用方须在整个调用期间保持有效引用和生产者租约，包含 AImageReader 的 AImage；只 acquire AHardwareBuffer 并不能阻止上游覆写。输入有未完成写入时提供 sync fence；支持所需扩展时，库复制 fd 并交给 EGL 排队等待，按 [EGL_ANDROID_native_fence_sync](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_native_fence_sync.txt) 的约定，调用 `eglCreateSyncKHR` 后副本由 EGL 管理。扩展不可用或导入、等待失败时，库对原 fd 做零超时 poll，不就绪返回 `ErrNotReady`。原 fd 始终归调用方。无 fence 时必须显式使用 -1；结构体默认值 0 表示检查 fd 0。
 
-首版在绘制后调用 `glFinish`，返回前已结束 GPU 对输入的读取，包括后续 swap 失败的情况。调用方在返回后可按自己的协议释放/复用输入；不提供 release fence 或异步释放回调。GPU context 丢失时命令已无法继续，返回 `ErrContextLost`，宿主重新 Attach 后使用新的生产者提交。
+库在绘制后插入可用的 EGL fence，在 swap 后等待 GPU 结束读取；swap 失败也会执行清理。若无可用 fence，或等待五秒超时、失败，则回退到 `glFinish`。这五秒不是整个调用的超时上限。调用方在返回后可按自己的协议释放/复用输入；不提供 release fence 或异步释放回调。GPU context 丢失时命令已无法继续，返回 `ErrContextLost`，宿主重新 Attach 后使用新的生产者提交。
 
-**性能限制：** 这里的 CPU 等待 GPU 完成与像素读回不同，但会增加调用耗时、限制吞吐；与桌面异步提交并不完全相同。当前只允许一个同步提交执行，不维护播放帧队列、不按 PTS 调度；并发调用等待串行执行。异步 native fence、三帧在途及 release fence 作为后续优化，首版没有 ErrBusy 队列接口。
+**性能限制：** 这里的 CPU 等待 GPU 完成与像素读回不同，但会增加调用耗时、限制吞吐；与桌面异步提交并不完全相同。当前只允许一个同步提交执行，不维护播放帧队列、不按 PTS 调度；并发调用等待串行执行。异步归还输入、三帧在途及 release fence 作为后续优化，首版没有 ErrBusy 队列接口。
 
 纹理缓存最多 16 项，按 acquire 保留的 AHardwareBuffer 身份命中，避免释放后指针复用误命中。每帧重新绑定 EGLImage 以获取生产者更新。缓存不持有 AImage 租约；调用方归还上游图像仍须遵守该次 GPU 读取已完成的条件。缓存淘汰、Detach/Close 在 GPU 完成后销毁纹理和 EGLImage，再 release 缓冲引用。
 
