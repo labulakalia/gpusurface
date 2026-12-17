@@ -25,7 +25,7 @@ Metal 使用线性采样绘制视频，沿用 `FitRect` 的保持宽高比、居
 
 `New`、`Resize`、`Attach`、`Detach`、`Close` 必须从 UIKit 主线程调用。调用方应通过原生宿主的主线程执行入口调用 Go；任意 goroutine 调用 `runtime.LockOSThread` 并不会把它变成 UIKit 主线程。返回 error 的方法会拒绝线程错误，`Detach` / `Close` 因没有 error 返回值而对线程误用 panic。
 
-`Present` / `PresentPixelBuffer` 可从工作 goroutine 调用，提交与显式生命周期操作内部串行化。UIKit 布局、应用与场景状态通知另有 Go mutex 与提交协调。不要同时在其他线程操作借出的 Metal command queue 或相关资源而绕过生产者同步契约。
+`Present` / `PresentPixelBuffer` 可从工作 goroutine 调用，提交之间串行。工作线程等待 `nextDrawable` 时不占用 UIKit 生命周期锁。等待期间布局、尺寸或容器发生变化时，旧提交返回 `ErrNotReady`，由调用方按新目标重试。不要同时在其他线程操作借出的 Metal command queue 或相关资源而绕过生产者同步契约。
 
 宿主示意（`hostUIView` 必须是宿主提供的真实原生 UIView*）：
 
@@ -49,7 +49,7 @@ err = video.PresentPixelBuffer(pixelBuffer)
 
 持有对象引用不等于禁止任意代码覆写像素。生产者不能在 GPU 完成前修改或手动复用同一块存储。正常 CVPixelBufferPool 应尊重引用计数；自行管理的 IOSurface 池必须自行实现完成/复用同步。`Device()` 和 `Queue()` 返回借用的 MTLDevice*、MTLCommandQueue*，在 Close 前有效，不能由调用方 release。使用同一 command queue 的生产者应先提交写入，再调用 Present，随后才在该 queue 中提交覆盖输入的工作；跨队列输入需要生产者完成就绪同步。
 
-纹理缓存最多保留 16 个底层 IOSurface 的封装；缓存按保留的 IOSurface 身份匹配，避免原始输入指针回收后误命中。缓存创建独立的 CVPixelBuffer 别名用于纹理导入，不永久保留生产者的 CVPixelBuffer，避免耗尽解码帧池。缓存与在途提交各自持有 Go 引用计数租约，缓存淘汰与 Close 不会提前释放仍被 GPU 完成回调持有的输入或纹理。Objective-C 对象不保存 Go 指针；purego 管理 block 闭包，提交后释放本地 block 引用，Metal 在 GPU 完成后释放其副本。
+纹理缓存最多保留 8 个底层 IOSurface 的封装；缓存按保留的 IOSurface 身份匹配，避免原始输入指针回收后误命中。缓存创建独立的 CVPixelBuffer 别名用于纹理导入，不永久保留生产者的 CVPixelBuffer，避免耗尽解码帧池。缓存与在途提交各自持有 Go 引用计数租约，缓存淘汰与 Close 不会提前释放仍被 GPU 完成回调持有的输入或纹理。Objective-C 对象不保存 Go 指针；purego 管理 block 闭包，提交后释放本地 block 引用，Metal 在 GPU 完成后释放其副本。
 
 最多允许 3 个 GPU command buffer 在途；达到上限返回 `ErrBusy`，不增加播放队列。`nextDrawable` 仍受系统 drawable 供应约束，允许系统超时，失败时返回 `ErrNotReady`；iOS 不承诺 macOS 的关闭显示同步行为。提交后的 GPU 错误会在后续提交时报告，调用方应 Close 并重建后端。
 
