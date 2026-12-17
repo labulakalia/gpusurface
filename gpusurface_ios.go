@@ -18,7 +18,8 @@ var ErrBusy = errIOSBusy
 
 // Surface presents GPU frames in a UIView of its own on iOS. New, Resize,
 // Attach, Detach and Close run on the UIKit main thread. Present can run on
-// another goroutine; operations are serialized internally. The producer must
+// another goroutine; submissions are serialized, but a lifecycle change can
+// invalidate a pending drawable and return ErrNotReady. The producer must
 // keep each input valid for the call and must not overwrite its pixels until
 // the surface's command queue has finished reading them. Native input objects
 // are retained until GPU completion, independently of the producer's reference.

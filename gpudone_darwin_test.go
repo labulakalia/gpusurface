@@ -76,3 +76,29 @@ func TestPresentedGPUReleases(t *testing.T) {
 		}
 	}
 }
+
+// Without Timings or presentation callbacks, Close still tracks the last
+// GPU submission. Keep a test-only reference to inspect its final status.
+func TestCloseTracksUntimedSubmission(t *testing.T) {
+	win, _, _ := testWindow(t, 400, 300)
+	frame := testIOSurface(t, 64, 48)
+	var s *Surface
+	var err error
+	onMain(func() { s, err = New(Options{Window: win, Composite: true}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { onMain(s.Close) })
+	if err := s.Present(frame); err != nil {
+		t.Fatal(err)
+	}
+	if s.lastSubmission == 0 || s.timings.next.Load() != 0 {
+		t.Fatal("missing GPU submission or unexpected timing record")
+	}
+	cb := msg(s.lastSubmission, selRetain)
+	defer release(&cb)
+	onMain(s.Close)
+	if status := msg(cb, selStatus); status != 4 || s.lastSubmission != 0 {
+		t.Fatalf("Close: status=%d, retained command buffer=%#x", status, s.lastSubmission)
+	}
+}

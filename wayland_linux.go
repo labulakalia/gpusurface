@@ -14,6 +14,8 @@ import (
 	"github.com/labulakalia/gpusurface/wl"
 )
 
+// Not a format failure: wait for release or choose another allocation.
+var errImportBusy = errors.New("gpusurface: Wayland buffer still in use")
 var errNoSubsurfaces = errors.New("gpusurface: the compositor has no wl_subcompositor or wp_viewporter")
 
 // wl_shm's own codes for its two first formats; the others are fourccs.
@@ -48,10 +50,11 @@ type waySurface struct {
 	// clock is the clock wp_presentation reports on.
 	clock atomic.Int32
 
-	imports   map[uint64]*importedBuffer
-	owned     sync.Map // wl_buffer to release callback for caller-owned DMA-BUFs
-	feedbacks sync.Map // in-flight wp_presentation_feedback proxies
-	shmBufs   []*shmBuffer
+	imports      map[uint64]*importedBuffer
+	owned        sync.Map      // wl_buffer to release callback for caller-owned DMA-BUFs
+	ownedChanged chan struct{} // coalesced wake-up, never blocks event dispatch
+	feedbacks    sync.Map      // in-flight wp_presentation_feedback proxies
+	shmBufs      []*shmBuffer
 
 	dispatch func(func())
 }
@@ -80,6 +83,7 @@ func newWaySurface(s *Surface, opts Options) (*waySurface, error) {
 		return nil, err
 	}
 	w := &waySurface{s: s, q: q, dispatch: opts.Dispatch, shmFormats: map[uint32]bool{}, modifiers: map[uint32][]uint64{}, imports: map[uint64]*importedBuffer{}}
+	w.ownedChanged = make(chan struct{}, 1)
 	w.compositor, _ = q.Bind(wl.Core("wl_compositor"), 4)
 	w.subcompositor, _ = q.Bind(wl.Core("wl_subcompositor"), 1)
 	w.viewporter, _ = q.Bind(wl.WpViewporter, 1)
@@ -281,6 +285,10 @@ func (w *waySurface) releaseOwned(buf wl.Proxy) {
 	if release, ok := w.owned.LoadAndDelete(buf); ok {
 		buf.Destroy(0)
 		release.(func())()
+		select {
+		case w.ownedChanged <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -355,17 +363,17 @@ func (w *waySurface) feedback(tag, submitted int64, rec int) {
 
 // bufferFor is the wl_buffer showing d.
 func (w *waySurface) bufferFor(d *DMABuf, forceRGB bool) (wl.Proxy, error) {
-	if d.Width <= 0 || d.Height <= 0 || d.Planes <= 0 {
+	if d.Width <= 0 || d.Height <= 0 || d.Planes <= 0 || d.Planes > len(d.FDs) {
 		return 0, ErrFormat
 	}
 	if d.hasFDs() && w.takesDMABuf(d.Fourcc, d.Modifier) {
-		if b, err := w.imported(d, w.importDMABuf); err == nil {
-			return b, nil
+		if b, err := w.imported(d, w.importDMABuf); err == nil || errors.Is(err, errImportBusy) {
+			return b, err
 		}
 	}
 	if !forceRGB && d.Memory && d.FDs[0] > 0 && w.takesShm(d.Fourcc) && d.Planes <= 2 {
-		if b, err := w.imported(d, w.importMemfd); err == nil {
-			return b, nil
+		if b, err := w.imported(d, w.importMemfd); err == nil || errors.Is(err, errImportBusy) {
+			return b, err
 		}
 	}
 	if !d.hasCPU() {
@@ -409,17 +417,25 @@ func (w *waySurface) imported(d *DMABuf, mk func(*DMABuf) (wl.Proxy, error)) (wl
 		if b.failed {
 			return 0, ErrFormat
 		}
-		b.busy.Store(true)
+		if !b.busy.CompareAndSwap(false, true) {
+			return 0, errImportBusy
+		}
 		return b.buf, nil
 	}
 	if len(w.imports) >= 64 {
 		evictIdleImports(w.imports, func(b wl.Proxy) { b.Destroy(0) })
+		if len(w.imports) >= 64 {
+			return 0, errImportBusy
+		}
 	}
 	buf, err := mk(d)
 	entry := &importedBuffer{buf: buf, failed: err != nil}
 	if err == nil {
 		entry.busy.Store(true)
-		w.listenRelease(buf, &entry.busy)
+		if err := w.listenRelease(buf, &entry.busy); err != nil {
+			buf.Destroy(0)
+			return 0, err
+		}
 	}
 	w.imports[d.Serial] = entry
 	return buf, err
@@ -508,13 +524,13 @@ func (w *waySurface) importMemfd(d *DMABuf) (wl.Proxy, error) {
 	if buf == 0 {
 		return 0, ErrFormat
 	}
-	w.listenRelease(buf, nil)
+	// imported installs the one and only wl_buffer.release listener.
 	return buf, nil
 }
 
-func (w *waySurface) listenRelease(buf wl.Proxy, busy *atomic.Bool) {
-	buf.Listen(func(op uint32, e wl.Event) {
-		if op == 0 && busy != nil {
+func (w *waySurface) listenRelease(buf wl.Proxy, busy *atomic.Bool) error {
+	return buf.Listen(func(op uint32, e wl.Event) {
+		if op == 0 {
 			busy.Store(false)
 		}
 	})
@@ -630,7 +646,10 @@ func (w *waySurface) newShmBuffer(width, height int, format, stride uint32) (*sh
 		return nil, errors.New("gpusurface: wl_shm_pool.create_buffer failed")
 	}
 	b := &shmBuffer{buf: buf, mem: mem, width: width, height: height, stride: stride, format: format}
-	w.listenRelease(buf, &b.busy)
+	if err := w.listenRelease(buf, &b.busy); err != nil {
+		b.destroy()
+		return nil, err
+	}
 	return b, nil
 }
 
@@ -639,7 +658,39 @@ func (b *shmBuffer) destroy() {
 	syscall.Munmap(b.mem)
 }
 
+func (w *waySurface) hasOwned() bool {
+	found := false
+	w.owned.Range(func(_, _ any) bool { found = true; return false })
+	return found
+}
+
+// drainOwned gives the compositor a chance to release the last visible
+// buffer. A display roundtrip alone does not establish wl_buffer.release.
+// Present has stopped; only the event goroutine can shrink the set.
+func (w *waySurface) drainOwned(detach func(), timeout time.Duration) {
+	if !w.hasOwned() {
+		return
+	}
+	detach()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for w.hasOwned() {
+		select {
+		case <-w.ownedChanged:
+		case <-timer.C:
+			// Keep Close bounded on a stalled display. Unconfirmed buffers
+			// are retired, not safe to overwrite (see PresentDMABuf).
+			return
+		}
+	}
+}
+
 func (w *waySurface) close() {
+	w.drainOwned(func() {
+		w.video.Marshal(wl.SurfaceAttach, nil, 0, 0, 0, 0)
+		w.video.Marshal(wl.SurfaceCommit, nil, 0)
+		w.q.Flush()
+	}, 100*time.Millisecond)
 	// Stop event dispatch before destroying proxies or unmapping shm buffers,
 	// then destroy the Wayland event queue last.
 	w.q.Stop()

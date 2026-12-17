@@ -425,3 +425,33 @@ func TestAndroidNativeWaitAcquireFencePreservesCallerFD(t *testing.T) {
 		t.Fatalf("caller fd closed prematurely: n=%d err=%v", nr, err)
 	}
 }
+
+func TestAndroidNativeFailedFenceImportTransfersDuplicate(t *testing.T) {
+	var p [2]int
+	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(p[0])
+	defer syscall.Close(p[1])
+	dup := -1
+	n := &androidEGL{
+		hasNativeFence: true,
+		createSync: func(_ uintptr, _ uint32, attrs *int32) uintptr {
+			// Simulate an EGL implementation cleaning up its fd later.
+			dup = int(unsafe.Slice(attrs, 3)[1])
+			return 0
+		},
+		waitSync:    func(uintptr, uintptr, int32) int32 { t.Fatal("wait on failed sync"); return 0 },
+		destroySync: func(uintptr, uintptr) uint32 { t.Fatal("destroy failed sync"); return 0 },
+	}
+	err := n.waitAcquireFence(p[0])
+	if dup < 0 || dup == p[0] {
+		t.Fatalf("EGL received fd %d, original %d", dup, p[0])
+	}
+	if closeErr := syscall.Close(dup); closeErr != nil {
+		t.Fatalf("duplicate was closed by the caller instead of EGL: %v", closeErr)
+	}
+	if !errors.Is(err, errAndroidNotReady) {
+		t.Fatalf("unsignaled borrowed fd: %v", err)
+	}
+}

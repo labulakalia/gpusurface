@@ -100,6 +100,7 @@ var (
 
 // DirectComposition, for Options.Composite.
 const (
+	swapEffectFlipSequential   = 3
 	factoryCreateSwapChainComp = 24 // CreateSwapChainForComposition
 	alphaModeIgnore            = 3
 	// IDCompositionDevice, IDCompositionTarget, IDCompositionVisual
@@ -302,12 +303,12 @@ func New(opts Options) (s *Surface, err error) {
 	}
 	s = &Surface{hwnd: opts.Window}
 	s.timings.recs = make([]Timing, opts.Timings)
-	defer func() {
+	// An explicit return nil, err clears the named result before defers run.
+	defer func(built *Surface) {
 		if err != nil {
-			s.Close()
-			s = nil
+			built.Close()
 		}
-	}()
+	}(s)
 	if opts.Adapter == "" {
 		s.device, s.ctx, err = device.NewOnGPU()
 	} else {
@@ -375,6 +376,9 @@ func (s *Surface) compose(dxgiDev uintptr, desc swapChainDesc1) error {
 		return fmt.Errorf("gpusurface: cannot create the DirectComposition device: %#x", uint32(hr))
 	}
 	desc.Width, desc.Height = s.clientSize()
+	// CreateSwapChainForComposition requires FLIP_SEQUENTIAL and
+	// DXGI_SCALING_STRETCH (zero), including the retry without tearing.
+	desc.SwapEffect = swapEffectFlipSequential
 	desc.AlphaMode = alphaModeIgnore
 	hr := call(s.factory, factoryCreateSwapChainComp, s.device, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&s.swapChain)))
 	if failed(hr) && s.tearing {

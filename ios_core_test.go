@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func iosTestNV12(format uint32, matrix int) iosFrameInfo {
@@ -364,5 +365,75 @@ func TestIOSOnPresentedAndNilClear(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("cleared callback was still invoked (%d)", calls)
+	}
+}
+
+// Simulate the native wait outside its resource lock, not a Metal device.
+type iosWaitingNative struct {
+	*iosFake
+	entered, resume chan struct{}
+	result          error
+}
+
+func (n *iosWaitingNative) present(uintptr, iosInput, iosUniforms, iosTarget) error {
+	close(n.entered)
+	<-n.resume
+	return n.result
+}
+
+func TestIOSLifecycleDoesNotWaitForDrawable(t *testing.T) {
+	c, fake := iosFixture()
+	n := &iosWaitingNative{fake, make(chan struct{}), make(chan struct{}), errIOSNotReady}
+	c.native = n
+	done := make(chan error, 1)
+	go func() { done <- c.present(1, iosPixelBuffer, iosTestClock()) }()
+	<-n.entered
+	lifecycle := make(chan error, 1)
+	go func() {
+		err := c.resize(200, 100)
+		c.detach()
+		if err == nil {
+			err = c.attach(2)
+		}
+		c.close()
+		lifecycle <- err
+	}()
+	select {
+	case err := <-lifecycle:
+		close(n.resume)
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		close(n.resume)
+		t.Fatal("UIKit lifecycle blocked on a pending drawable")
+	}
+	if err := <-done; !errors.Is(err, errIOSNotReady) {
+		t.Fatalf("stale drawable: %v", err)
+	}
+	if n.closes != 1 || n.detaches != 1 || n.attaches != 1 || c.timings.next.Load() != 0 {
+		t.Fatal("unexpected lifecycle counts or stale timing")
+	}
+}
+
+func TestIOSCommitReturningAfterCloseDoesNotPublish(t *testing.T) {
+	c, fake := iosFixture()
+	n := &iosWaitingNative{fake, make(chan struct{}), make(chan struct{}), nil}
+	c.native = n
+	c.setOnPresented(func(_, _, _ int64) { t.Error("callback published after Close") })
+	done := make(chan error, 1)
+	go func() { done <- c.present(1, iosPixelBuffer, iosTestClock()) }()
+	<-n.entered
+	closed := make(chan struct{})
+	go func() { c.close(); close(closed) }()
+	select {
+	case <-closed:
+		close(n.resume)
+	case <-time.After(2 * time.Second):
+		close(n.resume)
+		t.Fatal("Close blocked on pending submission")
+	}
+	if err := <-done; err != nil || c.timings.next.Load() != 0 {
+		t.Fatalf("commit returned %v; timing count=%d", err, c.timings.next.Load())
 	}
 }

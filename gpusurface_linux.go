@@ -36,8 +36,10 @@ import (
 // fixed: producers in other modules declare the same struct (Planck's
 // capture.DMABuf). FDs hold each plane's DMA-BUF (0 for none), CPU each
 // plane's bytes in memory (nil for none), at Offsets and Pitches. Memory
-// says FDs are memfds holding the CPU planes. Serial tells frames apart
-// for the surface's cache of what it made of them.
+// says FDs are memfds holding the CPU planes. For cached FD imports with
+// Present or PresentFrame, Serial must identify one allocation and layout
+// for the surface's lifetime, including across decoder pool replacements.
+// Never overwrite an in-use buffer. Use PresentDMABuf for release feedback.
 type DMABuf struct {
 	Fourcc        uint32
 	Modifier      uint64
@@ -266,7 +268,10 @@ func (s *Surface) presentFrame(d *DMABuf, tag int64, forceRGB bool) error {
 // visible rectangle from the top left of the allocation. On success, release
 // is called once when the compositor releases the buffer, the surface closes,
 // or the frame is dropped while the window has no allocated content. On
-// error, the caller retains ownership.
+// error, the caller retains ownership. Before Close, mark the outgoing
+// pool retired: releases during shutdown may be cancellation on timeout,
+// not compositor acknowledgment. Drop those references without reusing
+// their storage. Callbacks must not block on the GTK main thread.
 func (s *Surface) PresentDMABuf(d DMABuf, width, height int, release func()) error {
 	return s.PresentDMABufTagged(d, width, height, 0, release)
 }

@@ -91,6 +91,14 @@ func TestComposite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	const scGetDesc1 = 18 // IDXGISwapChain1::GetDesc1
+	var desc swapChainDesc1
+	if hr := call(s.SwapChain(), scGetDesc1, uintptr(unsafe.Pointer(&desc))); failed(hr) {
+		t.Fatalf("GetDesc1: %#x", uint32(hr))
+	}
+	if desc.SwapEffect != swapEffectFlipSequential || desc.Scaling != 0 {
+		t.Fatalf("composition swap chain: effect=%d, scaling=%d", desc.SwapEffect, desc.Scaling)
+	}
 	if w, h := s.Size(); w != 320 || h != 180 {
 		t.Fatalf("surface %dx%d, want the client size 320x180", w, h)
 	}
@@ -153,6 +161,15 @@ func TestFitViewport(t *testing.T) {
 	}
 	if s.fitViewport(2560, 720) || s.vp != (viewport{W: 5120, H: 1440, MaxDepth: 1}) {
 		t.Fatalf("32:9 in 32:9: viewport %+v", s.vp)
+	}
+}
+
+func TestNewMissingAdapterReturnsError(t *testing.T) {
+	// An impossible adapter name fails after allocating the Surface, but
+	// before DXGI ever uses the window. Cleanup must not mask the error.
+	s, err := New(Options{Window: 1, Adapter: "gpusurface\x00no-such-adapter"})
+	if err == nil || s != nil {
+		t.Fatalf("New with missing adapter = %p, %v; want nil, error", s, err)
 	}
 }
 

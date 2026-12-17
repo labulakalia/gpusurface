@@ -400,9 +400,10 @@ func (n *androidEGL) waitAcquireFence(fd int) error {
 				if waitOK {
 					return nil
 				}
-			} else {
-				_ = syscall.Close(int(dupFD))
 			}
+			// EGL_ANDROID_native_fence_sync transfers ownership on the
+			// call, even on failure. Only the borrowed original is ours
+			// to poll; the duplicate may already have been recycled.
 		}
 	}
 	return androidPollFence(int32(fd))

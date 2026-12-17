@@ -224,7 +224,8 @@ func (n *iosMetal) layout() {
 		}
 		return int(v)
 	}
-	n.state = iosTarget{width: dimension(bounds.W), height: dimension(bounds.H), scale: scale}
+	previous := n.state
+	n.state = iosTarget{width: dimension(bounds.W), height: dimension(bounds.H), scale: scale, generation: previous.generation}
 	active := !n.inactive && iosSend(iosSend(iosAPI.clsUIApplication, "sharedApplication"), "applicationState") == 0
 	var scene uintptr
 	if window != 0 {
@@ -239,6 +240,9 @@ func (n *iosMetal) layout() {
 		active = active && scene != n.inactiveScene && iosSend(scene, "activationState") == 0
 	}
 	n.state.ready = window != 0 && active && n.state.width > 0 && n.state.height > 0
+	if n.state != previous {
+		n.state.generation++
+	}
 	iosSend(iosAPI.clsCATransaction, "begin")
 	iosSend(iosAPI.clsCATransaction, "setDisableActions:", true)
 	iosAPI.setRect(n.layer, iosAPI.selSetFrame, bounds)
@@ -259,7 +263,10 @@ func (n *iosMetal) resize(w, h int) error {
 		return errIOSClosed
 	}
 	n.drawableSize(w, h)
-	n.state.width, n.state.height = w, h
+	if n.state.width != w || n.state.height != h {
+		n.state.width, n.state.height = w, h
+		n.state.generation++
+	}
 	// Readiness also depends on window and application state; resizing alone
 	// cannot reactivate a suspended or detached target.
 	return nil
@@ -270,6 +277,12 @@ func (n *iosMetal) attach(view uintptr) error {
 	if iosSend(view, "isKindOfClass:", iosClass("UIView")) == 0 || view == n.view || iosSend(view, "isDescendantOfView:", n.view) != 0 {
 		return ErrFormat
 	}
+	// Invalidate a pending drawable before moving the view. UIKit can
+	// synchronously call layout from removeFromSuperview, so unlock first.
+	n.mu.Lock()
+	n.state.ready = false
+	n.state.generation++
+	n.mu.Unlock()
 	iosSend(n.view, "removeFromSuperview")
 	iosAPI.setRect(n.view, iosAPI.selSetFrame, iosAPI.rect(view, iosAPI.selBounds))
 	if n.composite {
@@ -284,6 +297,8 @@ func (n *iosMetal) detach() {
 	pool := iosAPI.poolPush()
 	defer iosAPI.poolPop(pool)
 	n.mu.Lock()
+	n.state.ready = false
+	n.state.generation++
 	n.flushCacheLocked()
 	if n.inactiveScene != 0 {
 		iosRelease(n.inactiveScene)
@@ -446,7 +461,7 @@ func (n *iosMetal) present(frame uintptr, kind iosInput, u iosUniforms, t iosTar
 	defer iosAPI.poolPop(pool)
 
 	n.mu.Lock()
-	if n.stopped || !n.state.ready || n.state.width != t.width || n.state.height != t.height {
+	if n.stopped || !n.state.ready || n.state.generation != t.generation || n.state.width != t.width || n.state.height != t.height {
 		n.mu.Unlock()
 		return ErrNotReady
 	}
@@ -486,7 +501,7 @@ func (n *iosMetal) present(frame uintptr, kind iosInput, u iosUniforms, t iosTar
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.stopped || !n.state.ready || n.queue == 0 {
+	if n.stopped || !n.state.ready || n.state.generation != t.generation || n.queue == 0 {
 		f.release()
 		return ErrNotReady
 	}

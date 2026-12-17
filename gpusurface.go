@@ -7,8 +7,9 @@
 // cycles through a small pool of frames), samples it in one pass into the
 // window's drawable, converting YUV to RGB in the shader, and presents at
 // once: on macOS a CAMetalLayer of its own with two drawables and display
-// sync off, on Windows a flip-discard swap chain presenting with sync
-// interval 0 and tearing where the system allows it.
+// sync off, on Windows a flip-model swap chain (flip-sequential for
+// DirectComposition, flip-discard for HWND) presenting with sync interval 0
+// and tearing where the system allows it.
 //
 // On iOS, Present also takes an IOSurface, and PresentPixelBuffer takes a
 // CVPixelBuffer. A UIKit host supplies a UIView container for an independent

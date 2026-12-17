@@ -41,6 +41,7 @@ type iosTarget struct {
 	width, height int
 	scale         float64
 	ready         bool
+	generation    uint64 // invalidates a pending drawable even after same-size reattachment
 }
 
 // Five float4 vectors, matching the Metal constant buffer. The shader dots
@@ -100,6 +101,8 @@ func iosFrameUniforms(f iosFrameInfo, target iosTarget) (iosUniforms, error) {
 // successful present retains its input until the Metal completion callback.
 type iosNative interface {
 	target() iosTarget
+	// These may overlap a lifecycle operation. Implementations retain
+	// their working set and revalidate the target before committing.
 	frameInfo(uintptr, iosInput) (iosFrameInfo, error)
 	present(uintptr, iosInput, iosUniforms, iosTarget) error
 	resize(int, int) error
@@ -109,6 +112,9 @@ type iosNative interface {
 }
 
 type iosCore struct {
+	// Only submitters take submitMu. UIKit must never queue behind a
+	// worker waiting for nextDrawable. mu protects lifecycle and timings.
+	submitMu    sync.Mutex
 	mu          sync.Mutex
 	native      iosNative
 	timings     *timings
@@ -142,46 +148,57 @@ func (c *iosCore) present(frame uintptr, kind iosInput, now func() int64) error 
 }
 
 func (c *iosCore) presentTagged(frame uintptr, kind iosInput, tag int64, now func() int64) error {
+	c.submitMu.Lock()
+	submitted, err := c.submit(frame, kind, now)
+	if err != nil {
+		c.submitMu.Unlock()
+		return err
+	}
+	// A commit may have completed just before Close acquired the lock.
+	// Keep its successful return, but do not start new bookkeeping after
+	// Close. Timings must remain immutable for the caller.
+	var cb *func(tag, submitted, presented int64)
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return errIOSClosed
+	if !c.closed {
+		if i := c.timings.start(submitted); i >= 0 {
+			c.timings.recs[i].Encoded = now()
+			c.timings.resolve(i, 0)
+		}
+		cb = c.onPresented.Load()
 	}
-	if frame == 0 {
-		c.mu.Unlock()
-		return ErrFormat
-	}
-	submitted := now()
-	target := c.native.target()
-	if !target.ready {
-		c.mu.Unlock()
-		return errIOSNotReady
-	}
-	f, err := c.native.frameInfo(frame, kind)
-	if err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	u, err := iosFrameUniforms(f, target)
-	if err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	if err := c.native.present(frame, kind, u, target); err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	if i := c.timings.start(submitted); i >= 0 {
-		c.timings.recs[i].Encoded = now()
-		// No true screen timestamp is exposed by this initial bridge.
-		c.timings.resolve(i, 0)
-	}
-	cb := c.onPresented.Load()
 	c.mu.Unlock()
+	c.submitMu.Unlock()
 	if cb != nil {
 		(*cb)(tag, submitted, 0)
 	}
 	return nil
+}
+
+func (c *iosCore) submit(frame uintptr, kind iosInput, now func() int64) (int64, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, errIOSClosed
+	}
+	if frame == 0 {
+		c.mu.Unlock()
+		return 0, ErrFormat
+	}
+	submitted := now()
+	target := c.native.target()
+	c.mu.Unlock()
+	if !target.ready {
+		return 0, errIOSNotReady
+	}
+	f, err := c.native.frameInfo(frame, kind)
+	if err != nil {
+		return 0, err
+	}
+	u, err := iosFrameUniforms(f, target)
+	if err != nil {
+		return 0, err
+	}
+	return submitted, c.native.present(frame, kind, u, target)
 }
 
 func (c *iosCore) resize(w, h int) error {

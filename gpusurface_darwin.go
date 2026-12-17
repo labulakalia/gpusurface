@@ -85,6 +85,7 @@ var (
 	selAddPresented     = objc.RegisterName("addPresentedHandler:")
 	selPresentDrawable  = objc.RegisterName("presentDrawable:")
 	selCommit           = objc.RegisterName("commit")
+	selStatus           = objc.RegisterName("status")
 	selPresentedTime    = objc.RegisterName("presentedTime")
 	selGPUEndTime       = objc.RegisterName("GPUEndTime")
 	selRetain           = objc.RegisterName("retain")
@@ -241,6 +242,7 @@ type pending struct {
 // Surface presents frames into a window.
 type Surface struct {
 	device, queue        uintptr
+	lastSubmission       uintptr // retained Metal command buffer, independent of timings
 	window               uintptr
 	layer                uintptr
 	host                 uintptr // the view hosting layer, with Composite
@@ -362,6 +364,9 @@ func New(opts Options) (s *Surface, err error) {
 		return nil, errors.New("gpusurface: no Metal device")
 	}
 	s.queue = send(s.device, "newCommandQueue")
+	if s.queue == 0 {
+		return nil, errors.New("gpusurface: no Metal command queue")
+	}
 	if err = s.makePipelines(); err != nil {
 		return nil, err
 	}
@@ -588,7 +593,9 @@ func (s *Surface) OnPresentedGPU(f func(tag, submitted, gpuDone, presented int64
 
 // Present draws the frame in surface, an IOSurfaceRef in BGRA ('BGRA'),
 // NV12 ('420v') or P010 ('x420'), and presents it at once. A frame of
-// another shape than the drawable shows whole between black bars.
+// another shape than the drawable shows whole between black bars. A
+// successful return means submission, not completion. Order input reuse
+// on Queue or synchronize GPU access explicitly across queues.
 func (s *Surface) Present(surface uintptr) error { return s.PresentTagged(surface, 0) }
 
 // PresentTagged is Present with a tag the OnPresented handler receives
@@ -613,6 +620,10 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	}
 	cb := msg(s.queue, selCommandBuffer)
 	target := msg(d, selTexture)
+	if cb == 0 || target == 0 {
+		syscall6(lib.poolPop, pool, 0, 0, 0, 0, 0)
+		return errors.New("gpusurface: no Metal command buffer or drawable texture")
+	}
 	dw, dh := msg(target, selWidth), msg(target, selHeight)
 	load := uintptr(loadActionDontCare)
 	if s.fitFrame(f.width, f.height, dw, dh) {
@@ -621,6 +632,12 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	msg1(s.attachment, selSetLoadAction, load)
 	msg1(s.attachment, selSetTexture, target)
 	enc := msg1(cb, selRenderEncoder, s.pass)
+	// The reusable pass must not keep the previous drawable texture alive.
+	msg1(s.attachment, selSetTexture, 0)
+	if enc == 0 {
+		syscall6(lib.poolPop, pool, 0, 0, 0, 0, 0)
+		return errors.New("gpusurface: cannot create Metal render encoder")
+	}
 	msg3(enc, selSetVertexBytes, uintptr(unsafe.Pointer(&s.fit)), unsafe.Sizeof(s.fit), 0)
 	if f.format == FormatBGRA8 || f.format == FormatBGR10A2 {
 		msg1(enc, selSetPipeline, s.rgbPipeline)
@@ -660,6 +677,10 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	}
 	msg1(cb, selPresentDrawable, d)
 	msg(cb, selCommit)
+	// The presenting thread commits in order on one queue. Retain only its
+	// most recent submission, not a separate callback per frame.
+	release(&s.lastSubmission)
+	s.lastSubmission = msg(cb, selRetain)
 	syscall6(lib.poolPop, pool, 0, 0, 0, 0, 0)
 	return nil
 }
@@ -791,16 +812,28 @@ func (s *Surface) planeTexture(surface uintptr, plane int, format uintptr) uintp
 // done reports whether every frame recorded has its Presented.
 func (t *timings) done() bool { return t.resolved.Load() >= t.next.Load() }
 
-// Close waits for the frames presented to reach the screen, a second at
-// most, and frees the surface.
+func (s *Surface) submissionFinished() bool {
+	if s.lastSubmission == 0 {
+		return true
+	}
+	const completed, failed = 4, 5 // MTLCommandBufferStatus
+	status := msg(s.lastSubmission, selStatus)
+	return status == completed || status == failed
+}
+
+// Close runs on the main thread after the presenting worker stops. It
+// gives the last GPU submission and recorded presentation feedback a
+// shared one-second grace period. A timeout is not a fence: retire the
+// outgoing input pool rather than immediately overwriting it.
 func (s *Surface) Close() {
 	if !s.closing.CompareAndSwap(false, true) {
 		return
 	}
 	deadline := time.Now().Add(time.Second)
-	for !s.timings.done() && time.Now().Before(deadline) {
+	for (!s.submissionFinished() || !s.timings.done()) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
+	release(&s.lastSubmission)
 	if s.layer != 0 {
 		surfaces.Delete(s.layer)
 	}

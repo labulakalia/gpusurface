@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -497,5 +498,113 @@ func TestEvictIdleImportsPreservesBusy(t *testing.T) {
 	}
 	if len(destroyed) != 1 || destroyed[0] != wl.Proxy(102) {
 		t.Fatalf("destroyed proxies = %v, want [102]", destroyed)
+	}
+}
+
+func TestCachedImportRejectsBusyAndAcceptsRelease(t *testing.T) {
+	b := &importedBuffer{buf: wl.Proxy(101)}
+	s := &Surface{native: Native{AreaW: 640, AreaH: 360}}
+	s.way = &waySurface{s: s, imports: map[uint64]*importedBuffer{1: b},
+		modifiers: map[uint32][]uint64{FourccNV12: {0}}, shmFormats: map[uint32]bool{FourccNV12: true}}
+	d := &DMABuf{Fourcc: FourccNV12, Width: 64, Height: 48, Planes: 2, Serial: 1, FDs: [4]int32{3, 4}}
+	for _, memory := range []bool{false, true} {
+		d.Memory = memory
+		b.busy.Store(true)
+		if err := s.PresentFrame(d); !errors.Is(err, errImportBusy) {
+			t.Fatalf("Memory=%v, busy PresentFrame: %v", d.Memory, err)
+		}
+		b.busy.Store(false) // wl_buffer.release
+		if buf, err := s.way.bufferFor(d, false); err != nil || buf != b.buf || !b.busy.Load() {
+			t.Fatalf("Memory=%v, reacquire = %v, %v, busy %v", d.Memory, buf, err, b.busy.Load())
+		}
+	}
+}
+
+func TestWaylandCacheFullDoesNotEvictBusy(t *testing.T) {
+	w := &waySurface{imports: map[uint64]*importedBuffer{}}
+	for i := range 64 {
+		b := &importedBuffer{buf: wl.Proxy(i + 1)}
+		b.busy.Store(true)
+		w.imports[uint64(i)] = b
+	}
+	if _, err := w.imported(&DMABuf{Serial: 100}, nil); !errors.Is(err, errImportBusy) || len(w.imports) != 64 {
+		t.Fatalf("full cache: len=%d, err=%v", len(w.imports), err)
+	}
+}
+
+func TestWaylandDrainWaitsForReleaseOrRetiresOnce(t *testing.T) {
+	w := &waySurface{ownedChanged: make(chan struct{}, 1)}
+	w.drainOwned(func() { t.Fatal("detach without a lease") }, 0)
+	// A zero proxy exercises the real ownership path without libwayland:
+	// Destroy is a no-op for a null handle.
+	var calls int
+	released := make(chan struct{})
+	w.owned.Store(wl.Proxy(0), func() { calls++ })
+	w.drainOwned(func() {
+		go func() {
+			w.releaseOwned(0)
+			close(released)
+		}()
+	}, time.Second)
+	if w.hasOwned() {
+		t.Fatal("did not drain lease")
+	}
+	<-released
+	w.releaseOwned(0)
+	if calls != 1 {
+		t.Fatalf("release count = %d", calls)
+	}
+	w.owned.Store(wl.Proxy(0), func() { calls++ })
+	w.drainOwned(func() {}, 0)
+	if !w.hasOwned() || calls != 1 {
+		t.Fatal("timeout fabricated a release")
+	}
+	w.releaseOwned(0) // Close retires the lease after stopping the queue
+	w.releaseOwned(0)
+	if calls != 2 {
+		t.Fatalf("retirement count = %d", calls)
+	}
+}
+
+// A memfd used to register two listeners, losing the release event.
+// Check a real import and release on hosts with GTK 4 and Wayland.
+func TestWaylandMemfdReleaseLive(t *testing.T) {
+	win, iterate := gtkWindow(t, 320, 240, false)
+	var s *Surface
+	var err error
+	gtkDo(func() { s, err = New(Options{Window: win}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { gtkDo(s.Close) }()
+	if !s.Wayland() || !s.way.takesShm(FourccXRGB8888) || !s.native.hasArea() {
+		t.Skip("requires an allocated Wayland surface with XRGB8888 shm")
+	}
+	fd, err := memfd("gpusurface-release-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Ftruncate(fd, 64*48*4); err != nil {
+		t.Fatal(err)
+	}
+	d := &DMABuf{Fourcc: FourccXRGB8888, Width: 64, Height: 48, Planes: 1,
+		Memory: true, Serial: 7, FDs: [4]int32{int32(fd)}, Pitches: [4]uint32{64 * 4}}
+	gtkDo(func() { err = s.PresentFrame(d) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := s.way.imports[d.Serial]
+	if b == nil || b.failed {
+		t.Fatal("memfd was not imported")
+	}
+	s.way.video.Marshal(wl.SurfaceAttach, nil, 0, 0, 0, 0)
+	s.way.video.Marshal(wl.SurfaceCommit, nil, 0)
+	s.way.q.Flush()
+	for deadline := time.Now().Add(2 * time.Second); b.busy.Load() && time.Now().Before(deadline); {
+		iterate(10 * time.Millisecond)
+	}
+	if b.busy.Load() {
+		t.Fatal("no release after detaching memfd")
 	}
 }

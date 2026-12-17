@@ -218,6 +218,11 @@ func TestIOSNativeSubmissionFailureReleasesSlot(t *testing.T) {
 	pixel := iosTestPixel(t, iosNV12, true)
 	target := iosTarget{width: 64, height: 36, scale: 1, ready: true}
 	n.state = target
+	n.state.generation++
+	if err := n.present(pixel, iosPixelBuffer, iosUniforms{}, target); !errors.Is(err, ErrNotReady) || len(n.cache) != 0 {
+		t.Fatalf("old same-sized target imported a frame: %v", err)
+	}
+	target = n.state
 	var reservations []func(bool)
 	for range 3 {
 		done, err := n.flights.reserve()
