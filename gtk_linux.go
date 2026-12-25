@@ -141,9 +141,12 @@ func NativeOf(window uintptr) (Native, error) {
 		if n.WLDisplay == 0 || n.WLSurface == 0 {
 			return Native{}, errors.New("gpusurface: GTK gave no Wayland surface")
 		}
-	} else if gtk.x11Window != 0 {
+	} else if gtk.x11Window != 0 && gtk.x11Display != 0 {
 		n.XID = call(gtk.x11Window, n.GdkSurface)
 		n.XDisplay = call(gtk.x11Display, display)
+		if n.XID == 0 || n.XDisplay == 0 {
+			return Native{}, errors.New("gpusurface: GTK gave no X11 surface")
+		}
 	}
 	n.Area = findArea(window)
 	if n.Area == 0 {

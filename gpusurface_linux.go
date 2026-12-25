@@ -83,6 +83,7 @@ type Surface struct {
 	moved    bool
 
 	way *waySurface
+	x11 *x11Surface
 	pic *pictureMode
 
 	presented atomic.Pointer[func(tag, submitted, presented int64)]
@@ -118,31 +119,69 @@ func New(opts Options) (*Surface, error) {
 			return nil, err
 		}
 	}
+	if !n.Wayland && n.XDisplay != 0 && n.XID != 0 && !opts.Picture {
+		x11, err := newX11Surface(s, n)
+		if err == nil {
+			s.x11 = x11
+			return s, nil
+		}
+		if opts.AboveWindow || !errors.Is(err, errNoX11DMABuf) {
+			return nil, err
+		}
+	}
 	s.pic = newPictureMode(opts.Redraw)
 	return s, nil
 }
 
 // Accepts reports whether the surface shows DMA-BUFs of fourcc and
-// modifier as they are, which only a Wayland compositor with
-// zwp_linux_dmabuf_v1 does; others need the frames' planes in memory.
+// modifier as they are (Wayland zwp_linux_dmabuf_v1 or X11 EGL dma_buf_import);
+// others need the frames' planes in memory.
 func (s *Surface) Accepts(fourcc uint32, modifier uint64) bool {
-	return s.way != nil && s.way.dmabuf != 0 && s.way.takesDMABuf(fourcc, modifier)
+	if s.way != nil && s.way.dmabuf != 0 {
+		return s.way.takesDMABuf(fourcc, modifier)
+	}
+	if s.x11 != nil {
+		return s.x11.takesDMABuf(fourcc, modifier)
+	}
+	return false
 }
 
-// SupportsDMABufFormat reports whether the Wayland compositor advertises
-// any modifier for fourcc. Accepts checks the modifier of a specific frame.
+// SupportsDMABufFormat reports whether the surface advertises any modifier
+// for fourcc. Accepts checks the modifier of a specific frame.
 func (s *Surface) SupportsDMABufFormat(fourcc uint32) bool {
-	if s.way == nil || s.way.dmabuf == 0 {
-		return false
+	if s.way != nil && s.way.dmabuf != 0 {
+		s.way.formatsMu.Lock()
+		defer s.way.formatsMu.Unlock()
+		return len(s.way.modifiers[fourcc]) > 0
 	}
-	s.way.formatsMu.Lock()
-	defer s.way.formatsMu.Unlock()
-	return len(s.way.modifiers[fourcc]) > 0
+	if s.x11 != nil {
+		return s.x11.SupportsDMABufFormat(fourcc)
+	}
+	return false
 }
 
 // Wayland reports whether the surface shows frames in a subsurface of its
-// own; otherwise it is in picture mode (Bitmap).
+// own; otherwise it is X11 EGL or picture mode (Bitmap).
 func (s *Surface) Wayland() bool { return s.way != nil }
+
+// X11 reports whether the surface shows DMA-BUF frames via X11 EGL
+// EXT_image_dma_buf_import.
+func (s *Surface) X11() bool { return s.x11 != nil }
+
+// SetTopInset reserves px logical pixels (DIPs) at the top of the X11 video
+// child window so parent GTK chrome (such as a merged tab/title bar) stays
+// visible. It is a no-op on Wayland and picture mode.
+func (s *Surface) SetTopInset(px int) {
+	if s.x11 == nil {
+		return
+	}
+	s.x11.setTopInset(px)
+	s.layoutMu.Lock()
+	n := s.native
+	s.moved = true
+	s.layoutMu.Unlock()
+	s.x11.applyLayout(n)
+}
 
 // Layout reads the place of MyGo's content in the window again, after the
 // window changed size; Resize applies it. Call it on the main thread.
@@ -175,6 +214,10 @@ func (s *Surface) area() (n Native, moved bool) {
 func (s *Surface) Size() (w, h int) {
 	s.layoutMu.Lock()
 	defer s.layoutMu.Unlock()
+	if s.x11 != nil {
+		_, _, w, h = s.x11.calcRect(s.native)
+		return w, h
+	}
 	return s.native.AreaW * s.native.Scale, s.native.AreaH * s.native.Scale
 }
 
@@ -204,6 +247,9 @@ func (s *Surface) Resize(w, h int) error {
 	if s.way != nil {
 		n, _ := s.area()
 		s.way.applyLayout(n)
+	} else if s.x11 != nil {
+		n, _ := s.area()
+		s.x11.applyLayout(n)
 	}
 	return nil
 }
@@ -252,6 +298,11 @@ func (s *Surface) presentFrame(d *DMABuf, tag int64, forceRGB bool) error {
 	var err error
 	if s.way != nil {
 		err = s.way.present(d, tag, submitted, rec, forceRGB)
+	} else if s.x11 != nil {
+		if !d.hasFDs() {
+			return ErrFormat
+		}
+		err = s.x11.presentOwned(d, d.Width, d.Height, tag, nil)
 	} else {
 		err = s.pic.present(d)
 		if rec >= 0 {
@@ -289,6 +340,9 @@ func (s *Surface) PresentDMABufTagged(d DMABuf, width, height int, tag int64, re
 	if !s.Accepts(d.Fourcc, d.Modifier) {
 		return fmt.Errorf("%w: compositor does not support %s modifier %#x", ErrFormat, fourccString(d.Fourcc), d.Modifier)
 	}
+	if s.x11 != nil {
+		return s.x11.presentOwned(&d, width, height, tag, release)
+	}
 	return s.way.presentOwned(&d, width, height, tag, release)
 }
 
@@ -300,6 +354,9 @@ func (s *Surface) Close() {
 	}
 	if s.way != nil {
 		s.way.close()
+	}
+	if s.x11 != nil {
+		s.x11.close()
 	}
 }
 
