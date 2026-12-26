@@ -16,6 +16,7 @@ type iosRect struct{ X, Y, W, H float64 }
 type iosColor struct{ R, G, B, A float64 }
 
 var iosAPI struct {
+	copyWord                                           func(*uintptr, uintptr, uintptr) uintptr
 	once                                               sync.Once
 	err                                                error
 	handles                                            map[string]uintptr
@@ -142,7 +143,9 @@ func iosLookupConstant(framework, name string) (uintptr, bool) {
 	if err != nil || p == 0 {
 		return 0, false
 	}
-	return *(*uintptr)(unsafe.Pointer(p)), true
+	var value uintptr
+	iosAPI.copyWord(&value, p, unsafe.Sizeof(value))
+	return value, true
 }
 func iosConstant(framework, name string) uintptr {
 	if v, ok := iosLookupConstant(framework, name); ok {
@@ -181,6 +184,7 @@ func loadIOS() error {
 		bind := func(dst any, framework, symbol string) {
 			purego.RegisterLibFunc(dst, iosAPI.handles[framework], symbol)
 		}
+		bind(&iosAPI.copyWord, "System", "memcpy")
 		bind(&iosAPI.mainThread, "System", "pthread_main_np")
 		// clock_gettime_nsec_np(CLOCK_UPTIME_RAW) below provides nanoseconds without
 		// floating point conversion or overflow in mach timebase multiplication.

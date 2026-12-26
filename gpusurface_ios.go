@@ -213,3 +213,41 @@ func iosMainThread() error {
 	}
 	return nil
 }
+
+// SetViewport applies to subsequent submissions. Resubmit the last leased
+// decoder frame for immediate redraw while a remote desktop is idle.
+func (s *Surface) SetViewport(v Viewport) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
+	if !v.valid() {
+		return ErrFormat
+	}
+	s.core.mu.Lock()
+	defer s.core.mu.Unlock()
+	if s.core.closed {
+		return ErrClosed
+	}
+	s.core.viewport = v
+	return nil
+}
+func (s *Surface) PresentPixelBufferTagged(buffer uintptr, tag int64) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
+	return s.core.presentTagged(buffer, iosPixelBuffer, tag, Now)
+}
+
+// OnDisplayed reports actual display timestamps where supported, separately
+// from submission. Callbacks must not block or re-enter the surface. A
+// dropped frame or destroyed target may have no timestamp.
+func (s *Surface) OnDisplayed(f func(tag, submitted, displayed int64)) {
+	if s == nil || s.core == nil {
+		return
+	}
+	if f == nil {
+		s.core.onDisplayed.Store(nil)
+		return
+	}
+	s.core.onDisplayed.Store(&f)
+}

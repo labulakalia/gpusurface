@@ -38,14 +38,16 @@ type iosFrameInfo struct {
 }
 
 type iosTarget struct {
+	viewport      Viewport
+	displayed     *func(int64)
 	width, height int
 	scale         float64
 	ready         bool
 }
 
-// Five float4 vectors, matching the Metal constant buffer. The shader dots
+// Six float4 vectors, matching the Metal constant buffer. The shader dots
 // (Y, Cb, Cr) against the three rows after range normalization.
-type iosUniforms [20]float32
+type iosUniforms [24]float32
 
 const iosMaxDimension = 32768
 
@@ -71,7 +73,8 @@ func iosFrameUniforms(f iosFrameInfo, target iosTarget) (iosUniforms, error) {
 	default:
 		return u, ErrFormat
 	}
-	fit, _ := fitRect(uintptr(f.width), uintptr(f.height), uintptr(target.width), uintptr(target.height))
+	fit, cursor, _ := target.viewport.uniforms(f.width, f.height, target.width, target.height)
+	copy(u[20:], cursor[:])
 	copy(u[:4], fit[:])
 	if f.format == iosBGRA {
 		return u, nil
@@ -109,6 +112,8 @@ type iosNative interface {
 }
 
 type iosCore struct {
+	viewport    Viewport
+	onDisplayed atomic.Pointer[func(int64, int64, int64)]
 	mu          sync.Mutex
 	native      iosNative
 	timings     *timings
@@ -153,6 +158,11 @@ func (c *iosCore) presentTagged(frame uintptr, kind iosInput, tag int64, now fun
 	}
 	submitted := now()
 	target := c.native.target()
+	target.viewport = c.viewport
+	if cb := c.onDisplayed.Load(); cb != nil {
+		report := func(at int64) { (*cb)(tag, submitted, at) }
+		target.displayed = &report
+	}
 	if !target.ready {
 		c.mu.Unlock()
 		return errIOSNotReady

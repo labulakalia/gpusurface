@@ -19,7 +19,7 @@
 
 输入必须由生产者保证有效、内容就绪，并能通过 IOSurface 与 Metal 共享；不支持的格式或无法导入的图像返回 `ErrFormat`，不下载到 CPU 再上传。未知 YUV 矩阵以及已标记 PQ/HLG 的 CVPixelBuffer 返回 `ErrUnsupported`。首版不支持 P010、10 位输出或 HDR；`HDR10`、`Drawable10Bit`、`Adapter`、`Picture`、`AboveWindow` 选项会返回 `ErrUnsupported`。
 
-Metal 使用线性采样绘制视频，沿用 `FitRect` 的保持宽高比、居中和黑边计算。每次呈现会清为不透明黑色；没有新帧时保留最后显示的内容，直到系统重新创建显示目标。
+Metal 默认居中等比显示。通过 `SetViewport` 指定原始像素显示、缩放、偏移和光标位置，`SourcePoint` 排除黑边后反算触摸坐标。保留最近一帧用于静态画面重绘，调用 `PresentPixelBufferTagged` 时传入帧标识。
 
 ## 宿主与线程
 
@@ -62,7 +62,7 @@ err = video.PresentPixelBuffer(pixelBuffer)
 - `Close()` 幂等，移除视频视图并释放库持有的资源，不等待显示反馈或在主线程等待 GPU。已经提交的工作由purego 注册的 Metal 完成回调保留所需资源。
 - Close 后提交、Resize、Attach 返回 `ErrClosed`，`Size()` 为 0×0，`Device()` / `Queue()` 为 0。
 
-`Timings()` 仍在 Close 后读取。首版记录成功提交的 Submitted / Encoded，尚未接入真实屏幕呈现时间，Presented 始终为 0；不能用它估算完整显示延迟。iOS 的 `SetDirect` / `SetOverlayAtlas` 返回 `ErrUnsupported`，`Direct` 为 false；`SetOverlay` 与当前非 macOS 后端相同为空操作，UI 由宿主合成。
+`OnDisplayed` 通过 Metal drawable 的 presentedTime 获取真实上屏时间，以纳秒回报。被丢弃的帧可能没有回报。回调可能晚于 Close，不能阻塞，旧的 OnPresented 仅报告提交。
 
 ## 验证入口
 

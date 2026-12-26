@@ -32,13 +32,14 @@ var androidAPI struct {
 	createWindow                      func(uintptr, uintptr, uintptr, *int32) uintptr
 	makeCurrent                       func(uintptr, uintptr, uintptr, uintptr) uint32
 	destroyContext, destroySurface    func(uintptr, uintptr) uint32
+	surfaceAttrib                     func(uintptr, uintptr, int32, int32) uint32
 	querySurface                      func(uintptr, uintptr, int32, *int32) uint32
-	queryString                       func(uintptr, int32) uintptr
+	queryString                       func(uintptr, int32) *byte
 	swap                              func(uintptr, uintptr) uint32
 	swapInterval                      func(uintptr, int32) uint32
 	eglError                          func() int32
 	proc                              func(string) uintptr
-	getString                         func(uint32) uintptr
+	getString                         func(uint32) *byte
 	glError                           func() uint32
 	createShader                      func(uint32) uint32
 	shaderSource                      func(uint32, int32, **byte, *int32)
@@ -107,6 +108,7 @@ func loadAndroid() error {
 		bind(&androidAPI.makeCurrent, "libEGL.so", "eglMakeCurrent")
 		bind(&androidAPI.destroyContext, "libEGL.so", "eglDestroyContext")
 		bind(&androidAPI.destroySurface, "libEGL.so", "eglDestroySurface")
+		bind(&androidAPI.surfaceAttrib, "libEGL.so", "eglSurfaceAttrib")
 		bind(&androidAPI.querySurface, "libEGL.so", "eglQuerySurface")
 		bind(&androidAPI.queryString, "libEGL.so", "eglQueryString")
 		bind(&androidAPI.swap, "libEGL.so", "eglSwapBuffers")
@@ -151,15 +153,15 @@ func loadAndroid() error {
 	return androidAPI.err
 }
 
-func androidCString(p uintptr) string {
-	if p == 0 {
+func androidCString(p *byte) string {
+	if p == nil {
 		return ""
 	}
 	// EGL/GL extension strings are driver-owned, NUL-terminated and stable
 	// while the display/context is alive. Cap reads for a malformed driver.
 	b := make([]byte, 0, 1024)
 	for i := uintptr(0); i < 1<<20; i++ {
-		c := *(*byte)(unsafe.Pointer(p + i))
+		c := *(*byte)(unsafe.Add(unsafe.Pointer(p), i))
 		if c == 0 {
 			break
 		}

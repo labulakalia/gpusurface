@@ -37,7 +37,7 @@ func androidTestInput(t *testing.T) uintptr {
 	t.Helper()
 	h := androidTestLibrary(t, "libandroid.so")
 	var allocate func(*androidBufferDesc, *uintptr) int32
-	var lock func(uintptr, uint64, int32, uintptr, *uintptr) int32
+	var lock func(uintptr, uint64, int32, uintptr, **byte) int32
 	var unlock func(uintptr, uintptr) int32
 	purego.RegisterLibFunc(&allocate, h, "AHardwareBuffer_allocate")
 	purego.RegisterLibFunc(&lock, h, "AHardwareBuffer_lock")
@@ -49,13 +49,13 @@ func androidTestInput(t *testing.T) uintptr {
 	}
 	t.Cleanup(func() { androidAPI.bufferRelease(buffer) })
 	androidAPI.describe(buffer, &desc)
-	var pixels uintptr
-	if code := lock(buffer, 0x30, -1, 0, &pixels); code != 0 || pixels == 0 {
+	var pixels *byte
+	if code := lock(buffer, 0x30, -1, 0, &pixels); code != 0 || pixels == nil {
 		t.Fatalf("AHardwareBuffer_lock (test only): %d", code)
 	}
 	for y := uint32(0); y < desc.Height; y++ {
 		for x := uint32(0); x < desc.Width; x++ {
-			pixel := unsafe.Slice((*byte)(unsafe.Pointer(pixels+uintptr((y*desc.Stride+x)*4))), 4)
+			pixel := unsafe.Slice(pixels, desc.Stride*desc.Height*4)[(y*desc.Stride+x)*4:][:4]
 			pixel[0], pixel[1], pixel[2], pixel[3] = 0, 0, 0, 255
 			if y < 18 {
 				pixel[0] = 255
@@ -74,7 +74,7 @@ type androidTestReader struct {
 	reader, window         uintptr
 	acquire                func(uintptr, *uintptr) int32
 	imageDelete            func(uintptr)
-	data                   func(uintptr, int32, *uintptr, *int32) int32
+	data                   func(uintptr, int32, **byte, *int32) int32
 	rowStride, pixelStride func(uintptr, int32, *int32) int32
 }
 
@@ -119,7 +119,7 @@ func (r *androidTestReader) check(t *testing.T) {
 		}
 	}
 	defer r.imageDelete(image)
-	var ptr uintptr
+	var ptr *byte
 	var length, row, pixel int32
 	if r.data(image, 0, &ptr, &length) != 0 || r.rowStride(image, 0, &row) != 0 || r.pixelStride(image, 0, &pixel) != 0 {
 		t.Fatal("cannot read reference output")
@@ -134,10 +134,10 @@ func (r *androidTestReader) check(t *testing.T) {
 		{48, 92, [3]byte{0, 0, 0}},
 	} {
 		offset := sample.y*row + sample.x*pixel
-		if ptr == 0 || offset < 0 || offset+3 >= length {
+		if ptr == nil || offset < 0 || offset+3 >= length {
 			t.Fatal("output plane bounds")
 		}
-		got := unsafe.Slice((*byte)(unsafe.Pointer(ptr+uintptr(offset))), 4)
+		got := unsafe.Slice(ptr, length)[offset : offset+4]
 		for c, want := range sample.rgb {
 			delta := int(got[c]) - int(want)
 			if delta < -3 || delta > 3 {

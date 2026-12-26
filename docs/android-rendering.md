@@ -4,7 +4,7 @@
 
 ## 平台和依赖
 
-Android API 26+，arm64-v8a / x86_64，EGL 和 OpenGL ES 2。系统 API 全部经 `github.com/ebitengine/purego v0.11.3` 动态调用；本库没有 `import "C"` 或 C/C++/JNI 桥接源文件。
+Android API 26+，arm64-v8a / x86_64，EGL 和 OpenGL ES 3，必要时回退 ES 2。系统 API 全部经 `github.com/ebitengine/purego v0.11.3` 动态调用；本库没有 `import "C"` 或 C/C++/JNI 桥接源文件。
 
 当前 purego 的 Android `Dlopen` / `Dlsym` 内部使用其 `internal/cgo` 加载器，因此构建仍需 `CGO_ENABLED=1` 和 Android NDK；不能声称依赖链完全不使用 cgo。`CGO_ENABLED=0` 会在 purego 编译阶段失败。完全关闭 cgo 需要上游动态加载器支持，本次不修改或绕过依赖实现。
 
@@ -41,16 +41,16 @@ err = video.PresentHardwareBuffer(gpusurface.HardwareBufferFrame{
 | 输入 | 支持范围 |
 | --- | --- |
 | RGBA8 / RGBX8 | AHardwareBuffer 格式 1 / 2，单层、GPU_SAMPLED_IMAGE、未受保护；Present 默认支持 |
-| 8 位 YUV 420 | 格式 0x23，必须显式设置 DriverYUV；由外部纹理采样器隐式转换，依赖驱动支持 |
+| 8 位 YUV 420 | 接受 0x23、0x11、0x22 及部分厂商私有格式，需要相应驱动支持。 |
 | P010 / 10 位 / HDR / 受保护内容 / 多层图像 | 首版拒绝，不降级到 CPU 路径 |
 
-不把 YUV 当成连续 NV12 内存，不访问其 CPU 平面。外部纹理由驱动转换成 RGB，shader 不再施加第二次矩阵。AHardwareBuffer 句柄没有足以选择所有色彩语义的附件，且 EGL_NATIVE_BUFFER_ANDROID 忽略除 IMAGE_PRESERVED 外的导入属性；不能将 DMA-BUF 的 YUV hints 套用于此路径。因此首版不承诺显式 BT.601/709 或全/视频范围控制。调用方仅在目标设备验证颜色后启用 DriverYUV，不能将所有硬解 YUV 都当成已验证支持。RGB 输入按 SDR 内容处理，输入 alpha 被忽略，输出不透明。
+`HardwareBufferFrame.Matrix` 可设为 601 或 709，`FullRange` 指定量化范围。GLES 3 且支持 `GL_EXT_YUV_target` 时直接采样 YUV，在着色器中转换。缺少色彩信息或扩展时，仅在 `DriverYUV` 为 true 时允许驱动隐式转换，实际色彩需分机型验收。裁剪框 `Crop` 使用左上角和不包含在内的右下角像素坐标。
 
-输入 handle 和 acquire fence 都是借用。调用方须在整个调用期间保持有效引用和生产者租约，包含 AImageReader 的 AImage；只 acquire AHardwareBuffer 并不能阻止上游覆写。输入有未完成写入时提供 sync fence；库使用零超时 poll，不就绪返回 `ErrNotReady`，无效 fd/失败 fence 返回错误，绝不关闭或接管该 fd。无 fence 时必须显式使用 -1；结构体默认值 0 表示检查 fd 0。
+传入的句柄和 acquire fence 属于调用方。无栅栏时填写 -1，0 是有效 FD。支持原生同步时 GPU 等待复制的栅栏，其他设备零超时轮询，未就绪返回 `ErrNotReady`。
 
-首版在绘制后调用 `glFinish`，返回前已结束 GPU 对输入的读取，包括后续 swap 失败的情况。调用方在返回后可按自己的协议释放/复用输入；不提供 release fence 或异步释放回调。GPU context 丢失时命令已无法继续，返回 `ErrContextLost`，宿主重新 Attach 后使用新的生产者提交。
+`PresentHardwareBufferTagged` 同步完成读取。`PresentHardwareBufferAsync(frame, tag)` 返回调用方持有的释放栅栏，必须等其就绪或转交给 `AImage_deleteAsync`。只保留 AHardwareBuffer 引用无法阻止生产者覆写。返回 -1 表示没有未完成的 GPU 读取。无原生同步时自动同步等待。最多三次异步绘制在途，达到上限返回 `ErrBusy`。
 
-**性能限制：** 这里的 CPU 等待 GPU 完成与像素读回不同，但会增加调用耗时、限制吞吐；与桌面异步提交并不完全相同。当前只允许一个同步提交执行，不维护播放帧队列、不按 PTS 调度；并发调用等待串行执行。异步 native fence、三帧在途及 release fence 作为后续优化，首版没有 ErrBusy 队列接口。
+`SetViewport` 指定缩放、偏移、原始像素显示和光标位置，`SourcePoint` 反算点击坐标。静止画面重绘需保留最近一帧的 AImage 租约并重新提交。异步接口在 EGL 上下文丢失后尝试重建，成功后返回 `ErrNotReady` 以便重绘。
 
 纹理缓存最多 16 项，按 acquire 保留的 AHardwareBuffer 身份命中，避免释放后指针复用误命中。每帧重新绑定 EGLImage 以获取生产者更新。缓存不持有 AImage 租约；调用方归还上游图像仍须遵守该次 GPU 读取已完成的条件。缓存淘汰、Detach/Close 在 GPU 完成后销毁纹理和 EGLImage，再 release 缓冲引用。
 
@@ -68,7 +68,7 @@ EGL_BAD_SURFACE / BAD_NATIVE_WINDOW 标记目标失效，后续操作拒绝并�
 
 `eglSwapInterval(0)` 仅为请求，BufferQueue 和系统合成器仍可能限速，swap 也可能阻塞；Close/Detach 会等待该操作结束，不承诺固定超时或完全不等待显示。后台和销毁顺序必须由宿主协调。
 
-Timings 记录成功调用的 Submitted/Encoded，Encoded 包含 GPU 等待和 swap 时间；Presented 为 0，不伪造屏幕呈现时间。HDR10、Drawable10Bit、Adapter、Picture、AboveWindow 返回 ErrUnsupported。Direct/overlay 沿用非 macOS 占位接口，UI 由宿主合成。
+`OnDisplayed` 在驱动支持 EGL_ANDROID_get_frame_timestamps 时于后续提交中回报真实上屏时间，单位为 CLOCK_MONOTONIC 纳秒。最后一帧或被合成器丢弃的帧可能没有回报。旧的 OnPresented 仅报告提交。
 
 ## 验证
 

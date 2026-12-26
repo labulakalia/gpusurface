@@ -14,22 +14,30 @@ import (
 
 const iosShader = `#include <metal_stdlib>
 using namespace metal;
-struct Params { float4 fit, range, red, green, blue; };
+struct Params { float4 fit, range, red, green, blue, cursor; };
 struct Out { float4 pos [[position]]; float2 uv; };
 vertex Out vs(uint id [[vertex_id]], constant Params &p [[buffer(0)]]) {
  float2 uv = float2(id & 1, id >> 1); Out o; o.uv = uv;
  o.pos = float4((uv * float2(2,-2) + float2(-1,1)) * p.fit.xy + p.fit.zw, 0, 1); return o;
 }
 constexpr sampler smp(filter::linear, address::clamp_to_edge);
-fragment float4 rgb(Out i [[stage_in]], texture2d<float> t [[texture(0)]]) {
- return float4(t.sample(smp, i.uv).rgb, 1);
+float4 pointerColor(float3 rgb, float2 uv, float4 cursor) {
+ float2 p=(uv-cursor.xy)*cursor.zw;
+ if(cursor.z>0 && p.x>=0 && p.x<=p.y*0.72 && p.y<1-p.x*0.6) {
+  float edge=min(min(p.x,p.y*0.72-p.x),1-p.x*0.6-p.y);
+  return float4(float3(step(0.05,edge)),1);
+ }
+ return float4(rgb,1);
+}
+fragment float4 rgb(Out i [[stage_in]], texture2d<float> t [[texture(0)]], constant Params &p [[buffer(0)]]) {
+ return pointerColor(t.sample(smp, i.uv).rgb,i.uv,p.cursor);
 }
 fragment float4 yuv(Out i [[stage_in]], texture2d<float> y [[texture(0)]],
  texture2d<float> c [[texture(1)]], constant Params &p [[buffer(0)]]) {
  float l = (y.sample(smp, i.uv).r - p.range.x) * p.range.y;
  float2 uv = (c.sample(smp, i.uv).rg - p.range.z) * p.range.w;
  float3 v = float3(l, uv);
- return float4(dot(v,p.red.xyz), dot(v,p.green.xyz), dot(v,p.blue.xyz), 1);
+ return pointerColor(float3(dot(v,p.red.xyz),dot(v,p.green.xyz),dot(v,p.blue.xyz)),i.uv,p.cursor);
 }`
 
 const iosMaxCache = 8
@@ -497,7 +505,8 @@ func (n *iosMetal) present(frame uintptr, kind iosInput, u iosUniforms, t iosTar
 		return ErrNotReady
 	}
 	fw, fh := iosMsg(f.textures[0], iosAPI.selWidth), iosMsg(f.textures[0], iosAPI.selHeight)
-	fit, bars := fitRect(fw, fh, dw, dh)
+	fit, cursor, bars := t.viewport.uniforms(int(fw), int(fh), int(dw), int(dh))
+	copy(u[20:], cursor[:])
 	copy(u[:4], fit[:])
 
 	cb := iosMsg(n.queue, iosAPI.selCommandBuffer)
@@ -521,8 +530,8 @@ func (n *iosMetal) present(frame uintptr, kind iosInput, u iosUniforms, t iosTar
 		pipeline = n.yuv
 	}
 	iosMsg1(encoder, iosAPI.selSetRenderPipelineState, pipeline)
-	iosMsg3(encoder, iosAPI.selSetVertexBytes, uintptr(unsafe.Pointer(&u[0])), 80, 0)
-	iosMsg3(encoder, iosAPI.selSetFragmentBytes, uintptr(unsafe.Pointer(&u[0])), 80, 0)
+	iosMsg3(encoder, iosAPI.selSetVertexBytes, uintptr(unsafe.Pointer(&u[0])), unsafe.Sizeof(u), 0)
+	iosMsg3(encoder, iosAPI.selSetFragmentBytes, uintptr(unsafe.Pointer(&u[0])), unsafe.Sizeof(u), 0)
 	runtime.KeepAlive(u)
 	iosMsg2(encoder, iosAPI.selSetFragmentTexture, f.textures[0], 0)
 	if f.textures[1] != 0 {
@@ -543,6 +552,17 @@ func (n *iosMetal) present(frame uintptr, kind iosInput, u iosUniforms, t iosTar
 	})
 	iosMsg1(cb, iosAPI.selAddCompletedHandler, uintptr(block))
 	block.Release()
+	if t.displayed != nil {
+		report := *t.displayed
+		shown := objc.NewBlock(func(_ objc.Block, d objc.ID) {
+			seconds := objc.Send[float64](d, objc.RegisterName("presentedTime"))
+			if seconds > 0 {
+				report(int64(seconds * 1e9))
+			}
+		})
+		iosSend(drawable, "addPresentedHandler:", shown)
+		shown.Release()
+	}
 	iosMsg1(cb, iosAPI.selPresentDrawable, drawable)
 	iosMsg(cb, iosAPI.selCommit)
 	committed = true

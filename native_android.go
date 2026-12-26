@@ -5,6 +5,7 @@ package gpusurface
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -21,40 +22,85 @@ const (
 	androidEGLSyncFlushBit    = 0x0001 // EGL_SYNC_FLUSH_COMMANDS_BIT_KHR
 	androidEGLSyncSatisfied   = 0x30f6 // EGL_CONDITION_SATISFIED_KHR
 )
-const androidVertexShader = `attribute vec2 position;
+const androidVertexBody = `
 uniform vec4 fit;
-varying vec2 uv;
 void main() {
  gl_Position=vec4(position*fit.xy+fit.zw,0.0,1.0);
  uv=vec2(position.x*0.5+0.5,0.5-position.y*0.5);
 }`
-const androidFragmentShader = `#extension GL_OES_EGL_image_external : require
+const androidExternal = `#extension GL_OES_EGL_image_external : require
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 uniform samplerExternalOES video;
 varying vec2 uv;
-void main() { gl_FragColor=vec4(texture2D(video,uv).rgb,1.0); }
+#define OUTPUT gl_FragColor
+vec3 sampleVideo(vec2 p) { return texture2D(video,p).rgb; }
+`
+const androidYUVShader = `#version 300 es
+#extension GL_EXT_YUV_target : require
+precision highp float;
+uniform highp __samplerExternal2DY2YEXT video;
+uniform vec4 levels,coeff;
+in vec2 uv;
+out vec4 result;
+#define OUTPUT result
+vec3 sampleVideo(vec2 p) {
+ vec3 yuv=texture(video,p).rgb;
+ float y=(yuv.x-levels.x)*levels.y;
+ vec2 c=(yuv.yz-levels.zz)*levels.w;
+ return y+vec3(coeff.x*c.y,dot(coeff.yz,c),coeff.w*c.x);
+}
+`
+const androidFragmentBody = `
+uniform vec4 pointerInfo, crop;
+void main() {
+ vec2 p=(uv-pointerInfo.xy)*pointerInfo.zw;
+ vec3 rgb=sampleVideo(crop.xy+uv*crop.zw);
+ if(pointerInfo.z>0.0 && p.x>=0.0 && p.x<=p.y*0.72 && p.y<1.0-p.x*0.6) {
+   float edge=min(min(p.x,p.y*0.72-p.x),1.0-p.x*0.6-p.y);
+   rgb=vec3(step(0.05,edge));
+ }
+ OUTPUT=vec4(rgb,1.0);
+}
 `
 
+type androidProgram struct {
+	id                                uint32
+	fit, pointer, crop, levels, coeff int32
+}
 type androidImport struct {
 	buffer, image uintptr
 	texture       uint32
 }
+type androidStamp struct {
+	id     uint64
+	report *func(int64)
+}
 type androidEGL struct {
+	rawProgram                        androidProgram
+	dupFence                          func(uintptr, uintptr) int32
+	nextID                            func(uintptr, uintptr, *uint64) uint32
+	getTimes                          func(uintptr, uintptr, uint64, int32, *int32, *int64) uint32
+	pending                           []androidStamp
+	inflight                          []uintptr
 	window, display, context, surface uintptr
-	program                           uint32
+	program                           androidProgram
 	vertexBuffer                      uint32
-	fit                               int32
-	cache                             []androidImport
-	broken                            error
-	nativeBuffer                      func(uintptr) uintptr
-	createImage                       func(uintptr, uintptr, uint32, uintptr, *int32) uintptr
-	destroyImage                      func(uintptr, uintptr) uint32
-	bindImage                         func(uint32, uintptr)
-	createSync                        func(uintptr, uint32, *int32) uintptr
-	destroySync                       func(uintptr, uintptr) uint32
-	waitSync                          func(uintptr, uintptr, int32) int32
-	clientWaitSync                    func(uintptr, uintptr, int32, uint64) int32
-	hasNativeFence                    bool
+
+	cache          []androidImport
+	broken         error
+	nativeBuffer   func(uintptr) uintptr
+	createImage    func(uintptr, uintptr, uint32, uintptr, *int32) uintptr
+	destroyImage   func(uintptr, uintptr) uint32
+	bindImage      func(uint32, uintptr)
+	createSync     func(uintptr, uint32, *int32) uintptr
+	destroySync    func(uintptr, uintptr) uint32
+	waitSync       func(uintptr, uintptr, int32) int32
+	clientWaitSync func(uintptr, uintptr, int32, uint64) int32
+	hasNativeFence bool
 }
 
 func (n *androidEGL) eglFailure(operation string) error {
@@ -150,8 +196,13 @@ func (n *androidEGL) attach(window uintptr) (err error) {
 	if androidAPI.windowGeometry(window, 0, 0, visual) != 0 {
 		return errAndroidNotReady
 	}
-	contextAttrs := []int32{0x3098, 2, androidEGLNone}
+	contextAttrs := []int32{0x3098, 3, androidEGLNone}
 	n.context = androidAPI.createContext(n.display, config, 0, &contextAttrs[0])
+	if n.context == 0 {
+		androidAPI.eglError()
+		contextAttrs[1] = 2
+		n.context = androidAPI.createContext(n.display, config, 0, &contextAttrs[0])
+	}
 	if n.context == 0 {
 		return n.eglFailure("create context")
 	}
@@ -168,20 +219,54 @@ func (n *androidEGL) attach(window uintptr) (err error) {
 	// Interval 0 is only a request. Android's compositor/BufferQueue may still
 	// throttle swap; no display latency guarantee follows from this setting.
 	androidAPI.swapInterval(n.display, 0)
-	if err = n.createProgram(); err != nil {
+	if n.hasNativeFence {
+		if addr := androidAPI.proc("eglDupNativeFenceFDANDROID"); addr != 0 {
+			purego.RegisterFunc(&n.dupFence, addr)
+		}
+	}
+	if androidExtension(extensions, "EGL_ANDROID_get_frame_timestamps") {
+		a, b := androidAPI.proc("eglGetNextFrameIdANDROID"), androidAPI.proc("eglGetFrameTimestampsANDROID")
+		if a != 0 && b != 0 && androidAPI.surfaceAttrib(n.display, n.surface, 0x3430, 1) != 0 {
+			purego.RegisterFunc(&n.nextID, a)
+			purego.RegisterFunc(&n.getTimes, b)
+		}
+	}
+	if err = n.program.init(false); err != nil {
 		return err
 	}
+	if contextAttrs[1] == 3 && androidExtension(androidCString(androidAPI.getString(0x1f03)), "GL_EXT_YUV_target") {
+		// 部分驱动报告扩展却无法编译原始 YUV 采样器，仅在调用方允许时回退。
+		if err := n.rawProgram.init(true); err != nil {
+			slog.Warn("Android raw YUV sampling unavailable", "error", err)
+			if n.rawProgram.id != 0 {
+				androidAPI.deleteProgram(n.rawProgram.id)
+			}
+			n.rawProgram = androidProgram{}
+		}
+	}
 	n.broken = nil
-	return nil
+	vertices := [8]float32{-1, -1, 1, -1, -1, 1, 1, 1}
+	androidAPI.genBuffers(1, &n.vertexBuffer)
+	if n.vertexBuffer == 0 {
+		return errors.New("gpusurface: cannot allocate video vertex buffer")
+	}
+	androidAPI.bindBuffer(0x8892, n.vertexBuffer)
+	androidAPI.bufferData(0x8892, 32, unsafe.Pointer(&vertices[0]), 0x88e4)
+	runtime.KeepAlive(vertices)
+	return n.glFailure("initialize program")
 }
-func (n *androidEGL) createProgram() error {
+func (p *androidProgram) init(raw bool) error {
 	shaders := []uint32{}
 	defer func() {
 		for _, s := range shaders {
 			androidAPI.deleteShader(s)
 		}
 	}()
-	for i, source := range []string{androidVertexShader, androidFragmentShader} {
+	vs, fs := "attribute vec2 position; varying vec2 uv;", androidExternal
+	if raw {
+		vs, fs = "#version 300 es\nin vec2 position; out vec2 uv;", androidYUVShader
+	}
+	for i, source := range []string{vs + androidVertexBody, fs + androidFragmentBody} {
 		kind := uint32(0x8b31)
 		if i == 1 {
 			kind = 0x8b30
@@ -203,36 +288,34 @@ func (n *androidEGL) createProgram() error {
 			return fmt.Errorf("%w: Android external texture shader compile failed", ErrUnsupported)
 		}
 	}
-	n.program = androidAPI.createProgram()
-	if n.program == 0 {
+	p.id = androidAPI.createProgram()
+	if p.id == 0 {
 		return errors.New("gpusurface: cannot create GLES program")
 	}
 	for _, s := range shaders {
-		androidAPI.attachShader(n.program, s)
+		androidAPI.attachShader(p.id, s)
 	}
-	androidAPI.bindAttrib(n.program, 0, "position")
-	androidAPI.linkProgram(n.program)
+	androidAPI.bindAttrib(p.id, 0, "position")
+	androidAPI.linkProgram(p.id)
 	var ok int32
-	androidAPI.programStatus(n.program, 0x8b82, &ok)
+	androidAPI.programStatus(p.id, 0x8b82, &ok)
 	if ok == 0 {
 		return fmt.Errorf("%w: Android external texture shader link failed", ErrUnsupported)
 	}
-	n.fit = androidAPI.uniformLocation(n.program, "fit")
-	androidAPI.useProgram(n.program)
-	sampler := androidAPI.uniformLocation(n.program, "video")
-	if n.fit < 0 || sampler < 0 {
+	p.fit = androidAPI.uniformLocation(p.id, "fit")
+	androidAPI.useProgram(p.id)
+	sampler := androidAPI.uniformLocation(p.id, "video")
+	if p.fit < 0 || sampler < 0 {
 		return errors.New("gpusurface: missing GLES shader uniforms")
 	}
 	androidAPI.uniform1i(sampler, 0)
-	vertices := [8]float32{-1, -1, 1, -1, -1, 1, 1, 1}
-	androidAPI.genBuffers(1, &n.vertexBuffer)
-	if n.vertexBuffer == 0 {
-		return errors.New("gpusurface: cannot allocate video vertex buffer")
+	p.pointer = androidAPI.uniformLocation(p.id, "pointerInfo")
+	p.crop = androidAPI.uniformLocation(p.id, "crop")
+	if raw {
+		p.levels = androidAPI.uniformLocation(p.id, "levels")
+		p.coeff = androidAPI.uniformLocation(p.id, "coeff")
 	}
-	androidAPI.bindBuffer(0x8892, n.vertexBuffer)
-	androidAPI.bufferData(0x8892, 32, unsafe.Pointer(&vertices[0]), 0x88e4)
-	runtime.KeepAlive(vertices)
-	return n.glFailure("initialize program")
+	return nil
 }
 func (n *androidEGL) size() (int, int, error) {
 	if n.surface == 0 {
@@ -287,8 +370,18 @@ func (n *androidEGL) detach() {
 	if current && n.vertexBuffer != 0 {
 		androidAPI.deleteBuffers(1, &n.vertexBuffer)
 	}
-	if current && n.program != 0 {
-		androidAPI.deleteProgram(n.program)
+	if current && n.rawProgram.id != 0 {
+		androidAPI.deleteProgram(n.rawProgram.id)
+	}
+	n.rawProgram = androidProgram{}
+	for _, sync := range n.inflight {
+		n.destroySync(n.display, sync)
+	}
+	n.inflight = nil
+	n.pending = nil
+	n.nextID, n.getTimes, n.dupFence = nil, nil, nil
+	if current && n.program.id != 0 {
+		androidAPI.deleteProgram(n.program.id)
 	}
 	if n.display != 0 {
 		androidAPI.makeCurrent(n.display, 0, 0, 0)
@@ -303,7 +396,7 @@ func (n *androidEGL) detach() {
 		androidAPI.windowRelease(n.window)
 	}
 	n.window, n.display, n.context, n.surface = 0, 0, 0, 0
-	n.program = 0
+	n.program = androidProgram{}
 	n.vertexBuffer = 0
 	n.createSync, n.destroySync, n.waitSync, n.clientWaitSync = nil, nil, nil, nil
 	n.hasNativeFence = false
@@ -408,44 +501,103 @@ func (n *androidEGL) waitAcquireFence(fd int) error {
 	return androidPollFence(int32(fd))
 }
 func (n *androidEGL) present(frame HardwareBufferFrame) error {
+	err := n.draw(frame)
+	if frame.releaseFD == nil || !errors.Is(err, errAndroidContextLost) || n.window == 0 {
+		return err
+	}
+	// 窗口仍有效时在 EGL 线程上重建上下文，旧纹理与同步对象不会跨代复用。
+	if e := n.attach(n.window); e != nil {
+		return errors.Join(err, e)
+	}
+	return errAndroidNotReady
+}
+
+func (n *androidEGL) draw(frame HardwareBufferFrame) error {
 	w, h, err := n.size()
 	if err != nil {
 		return err
+	}
+	// Only asynchronous submissions keep their syncs. Never block the
+	// producer on a fourth outstanding draw.
+	for len(n.inflight) > 0 {
+		sync := n.inflight[0]
+		status := n.clientWaitSync(n.display, sync, 0, 0)
+		if status == 0x30f5 {
+			break
+		}
+		n.destroySync(n.display, sync)
+		n.inflight = n.inflight[1:]
+		if status != androidEGLSyncSatisfied {
+			return n.eglFailure("query release fence")
+		}
+	}
+	if frame.releaseFD != nil && len(n.inflight) >= 3 {
+		return ErrBusy
 	}
 	if err := n.waitAcquireFence(frame.AcquireFenceFD); err != nil {
 		return err
 	}
 	var desc androidBufferDesc
 	androidAPI.describe(frame.Buffer, &desc)
-	if err := validateAndroidBuffer(desc, frame.DriverYUV); err != nil {
+	raw := frame.Matrix != 0 && n.rawProgram.id != 0 && desc.Format != 1 && desc.Format != 2
+	if frame.Matrix != 0 && frame.Matrix != 601 && frame.Matrix != 709 {
+		return ErrFormat
+	}
+	if err := validateAndroidBuffer(desc, frame.DriverYUV || raw); err != nil {
 		return err
 	}
 	androidAPI.activeTexture(0x84c0)
 	if _, err := n.importBuffer(frame.Buffer); err != nil {
 		return err
 	}
-	fit, bars := fitRect(uintptr(desc.Width), uintptr(desc.Height), uintptr(w), uintptr(h))
+	crop := frame.Crop
+	bw, bh := int(desc.Width), int(desc.Height)
+	if crop == [4]int{} {
+		crop = [4]int{0, 0, bw, bh}
+	}
+	if crop[0] < 0 || crop[1] < 0 || crop[2] > bw || crop[3] > bh || crop[2] <= crop[0] || crop[3] <= crop[1] {
+		return ErrFormat
+	}
+	fw, fh := crop[2]-crop[0], crop[3]-crop[1]
+	fit, cursor, bars := frame.viewport.uniforms(fw, fh, w, h)
 	androidAPI.viewport(0, 0, int32(w), int32(h))
 	if bars {
 		androidAPI.clearColor(0, 0, 0, 1)
 		androidAPI.clear(0x4000)
 	}
-	androidAPI.useProgram(n.program)
-	androidAPI.uniform4f(n.fit, fit[0], fit[1], fit[2], fit[3])
+	program := n.program
+	if raw {
+		program = n.rawProgram
+	}
+	androidAPI.useProgram(program.id)
+	set := func(loc int32, v [4]float32) { androidAPI.uniform4f(loc, v[0], v[1], v[2], v[3]) }
+	set(program.fit, fit)
+	set(program.pointer, cursor)
+	set(program.crop, [4]float32{float32(crop[0]) / float32(bw), float32(crop[1]) / float32(bh), float32(fw) / float32(bw), float32(fh) / float32(bh)})
+	if raw {
+		levels, coeff := androidYUV(frame.Matrix, frame.FullRange)
+		set(program.levels, levels)
+		set(program.coeff, coeff)
+	}
 	androidAPI.bindBuffer(0x8892, n.vertexBuffer)
 	androidAPI.enableAttribute(0)
 	androidAPI.attributePointer(0, 2, 0x1406, 0, 0, nil)
 	androidAPI.draw(5, 0, 4)
 	var drawSync uintptr
 	if n.createSync != nil && n.clientWaitSync != nil && n.destroySync != nil {
-		drawSync = n.createSync(n.display, androidEGLSyncFence, nil)
+		if frame.releaseFD != nil && n.dupFence != nil {
+			drawSync = n.createSync(n.display, androidEGLSyncNativeFence, nil)
+		} else {
+			drawSync = n.createSync(n.display, androidEGLSyncFence, nil)
+		}
 	}
 	androidAPI.disableAttribute(0)
-	// Ensure GPU reading of the borrowed AHardwareBuffer has completed before
-	// returning (even on error) so the producer may safely reuse its buffer.
-	// Placing the wait after eglSwapBuffers lets SurfaceFlinger begin compositing
-	// immediately instead of stalling the pipeline with glFinish before swap.
+	// 只有成功导出释放栅栏时才可提前返回。同步调用、交换失败和不支持
+	// 原生栅栏的驱动都必须先完成 GPU 读取。
 	defer func() {
+		if frame.releaseFD != nil && *frame.releaseFD >= 0 {
+			return
+		}
 		if drawSync != 0 {
 			const fiveSeconds = 5_000_000_000
 			status := n.clientWaitSync(n.display, drawSync, androidEGLSyncFlushBit, fiveSeconds)
@@ -459,8 +611,37 @@ func (n *androidEGL) present(frame HardwareBufferFrame) error {
 	if err := n.glFailure("draw video"); err != nil {
 		return err
 	}
+	var id uint64
+	track := frame.displayed != nil && n.nextID != nil && n.nextID(n.display, n.surface, &id) != 0
 	if androidAPI.swap(n.display, n.surface) == 0 {
 		return n.eglFailure("swap video")
+	}
+	// swap flushes the native fence. Transfer the duplicate, never the EGLSync.
+	if frame.releaseFD != nil && n.dupFence != nil && drawSync != 0 {
+		if fd := n.dupFence(n.display, drawSync); fd >= 0 {
+			*frame.releaseFD = int(fd)
+			n.inflight = append(n.inflight, drawSync)
+			drawSync = 0
+		}
+	}
+	if track {
+		const maxHistory = 8
+		var name int32 = 0x343a
+		remaining := n.pending[:0]
+		for _, p := range n.pending {
+			var at int64
+			if n.getTimes(n.display, n.surface, p.id, 1, &name, &at) != 0 {
+				if at > 0 {
+					(*p.report)(at)
+				} else if at == -2 {
+					remaining = append(remaining, p)
+				}
+			}
+		}
+		if len(remaining) >= maxHistory {
+			remaining = remaining[1:]
+		}
+		n.pending = append(remaining, androidStamp{id, frame.displayed})
 	}
 	return nil
 }

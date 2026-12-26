@@ -2,14 +2,20 @@
 
 package gpusurface
 
-import "time"
+import (
+	"errors"
+	"syscall"
+	"time"
+	"unsafe"
+)
 
+var ErrBusy = errors.New("gpusurface: Android GPU frame limit reached")
 var ErrNotReady = errAndroidNotReady
 var ErrContextLost = errAndroidContextLost
 
 // Surface displays AHardwareBuffers through an independent ANativeWindow.
-// All EGL/GL calls run on an internal locked OS thread. Present is synchronous
-// through GPU reading completion, so the producer may reuse input on return.
+// EGL/GL runs on a locked OS thread. Only PresentHardwareBufferAsync may
+// transfer outstanding GPU reads to the caller via a release fence.
 type Surface struct {
 	timings timings
 	core    *androidCore
@@ -124,4 +130,52 @@ func (s *Surface) Close() {
 
 var androidClockStart = time.Now()
 
-func Now() int64 { return time.Since(androidClockStart).Nanoseconds() }
+func Now() int64 {
+	var ts syscall.Timespec
+	if _, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, 1, uintptr(unsafe.Pointer(&ts)), 0); errno == 0 {
+		return ts.Nano()
+	}
+	return time.Since(androidClockStart).Nanoseconds()
+}
+
+// SetViewport applies to subsequent submissions. Resubmit the last leased
+// decoder frame for immediate redraw while a remote desktop is idle.
+func (s *Surface) SetViewport(v Viewport) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
+	if !v.valid() {
+		return ErrFormat
+	}
+	return s.core.exec.call(func() error { s.core.viewport = v; return nil })
+}
+func (s *Surface) PresentHardwareBufferTagged(frame HardwareBufferFrame, tag int64) error {
+	if s == nil || s.core == nil {
+		return ErrClosed
+	}
+	return s.core.presentTagged(frame, tag, Now)
+}
+
+// PresentHardwareBufferAsync returns a caller-owned release fence. Keep the
+// producer lease until it signals or transfer it to AImage_deleteAsync.
+// A negative descriptor means reads are complete. Errors return no fence.
+func (s *Surface) PresentHardwareBufferAsync(frame HardwareBufferFrame, tag int64) (int, error) {
+	fd := -1
+	frame.releaseFD = &fd
+	err := s.PresentHardwareBufferTagged(frame, tag)
+	return fd, err
+}
+
+// OnDisplayed reports actual display timestamps where supported, separately
+// from submission. Callbacks must not block or re-enter the surface. A
+// dropped frame or destroyed target may have no timestamp.
+func (s *Surface) OnDisplayed(f func(tag, submitted, displayed int64)) {
+	if s == nil || s.core == nil {
+		return
+	}
+	if f == nil {
+		s.core.onDisplayed.Store(nil)
+		return
+	}
+	s.core.onDisplayed.Store(&f)
+}

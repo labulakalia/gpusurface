@@ -19,16 +19,24 @@ var (
 // HardwareBufferFrame is an Android AHardwareBuffer submission. Buffer and
 // AcquireFenceFD are borrowed for the entire call. Set AcquireFenceFD to -1
 // when the producer has completed its writes; fd 0 is a valid fence. The fd
-// is never closed or transferred. Keep an AImage/producer lease alive until
-// this synchronous call returns, even on failure; an AHardwareBuffer reference
-// alone does not prevent the producer from reusing storage.
+// is never closed or transferred. Hold the producer lease through synchronous
+// calls or until the returned asynchronous release fence signals. A buffer
+// reference alone does not prevent producer reuse.
 type HardwareBufferFrame struct {
+	viewport       Viewport
+	displayed      *func(int64)
+	releaseFD      *int
 	Buffer         uintptr
 	AcquireFenceFD int
-	// DriverYUV allows 8-bit YUV external sampling with the driver's implicit
-	// conversion. The producer must validate its color matrix/range on the
-	// target device. No explicit BT.601/709/full-range selection is promised.
+	// DriverYUV allows implicit conversion if the source metadata or raw
+	// sampler is unavailable. Its color accuracy depends on the driver.
 	DriverYUV bool
+	// Matrix selects BT.601 or BT.709 on GL_EXT_YUV_target. Zero always
+	// uses the driver. DriverYUV permits fallback if raw sampling is absent.
+	Matrix    int
+	FullRange bool
+	// Crop in buffer pixels, right and bottom exclusive. Zero uses all pixels.
+	Crop [4]int
 }
 
 // Matches AHardwareBuffer_Desc on supported 64-bit Android ABIs.
@@ -129,6 +137,8 @@ type androidNative interface {
 	close()
 }
 type androidCore struct {
+	viewport    Viewport
+	onDisplayed atomic.Pointer[func(int64, int64, int64)]
 	exec        *androidExecutor
 	native      androidNative
 	timings     *timings
@@ -166,8 +176,17 @@ func (c *androidCore) presentTagged(f HardwareBufferFrame, tag int64, now func()
 			return ErrFormat
 		}
 		submitted = now()
+		f.viewport = c.viewport
+		if cb := c.onDisplayed.Load(); cb != nil {
+			report := func(at int64) { (*cb)(tag, submitted, at) }
+			f.displayed = &report
+		}
 		if err := c.native.present(f); err != nil {
 			return err
+		}
+		// Android 旋转后实际尺寸可能到第一次 swap 才改变。
+		if w, h, err := c.native.size(); err == nil {
+			c.storeSize(w, h)
 		}
 		if i := c.timings.start(submitted); i >= 0 {
 			c.timings.recs[i].Encoded = now()
@@ -296,4 +315,16 @@ func androidFenceResult(result int32, events int16) error {
 		return errAndroidNotReady
 	}
 	return nil
+}
+
+func androidYUV(matrix int, full bool) (levels, coeff [4]float32) {
+	levels = [4]float32{16.0 / 255, 255.0 / 219, 128.0 / 255, 255.0 / 224}
+	if full {
+		levels = [4]float32{0, 1, 128.0 / 255, 1}
+	}
+	coeff = [4]float32{1.5748, -0.187324, -0.468124, 1.8556}
+	if matrix == 601 {
+		coeff = [4]float32{1.402, -0.344136, -0.714136, 1.772}
+	}
+	return
 }
