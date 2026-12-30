@@ -275,6 +275,7 @@ type Surface struct {
 	tearing              bool
 	adapterName          string
 	width, height        int
+	topInset             atomic.Int64
 	size                 atomic.Uint64
 	closed               atomic.Bool
 
@@ -680,12 +681,25 @@ func (s *Surface) viewBackBuffer() error {
 	return nil
 }
 
+// SetTopInset reserves px logical pixels (DIPs) at the top of the video
+// area so parent UI chrome (such as a merged tab/title bar) stays visible.
+func (s *Surface) SetTopInset(px int) {
+	s.topInset.Store(int64(max(px, 0)))
+}
+
 // fitViewport sets the viewport where a fw x fh picture shows whole in
-// the back buffer, and reports whether it leaves bars.
+// the back buffer below any reserved top inset, and reports whether it leaves bars.
 func (s *Surface) fitViewport(fw, fh int) (bars bool) {
-	x, y, w, h := FitRect(fw, fh, s.width, s.height)
-	s.vp = viewport{X: float32(x), Y: float32(y), W: float32(w), H: float32(h), MaxDepth: 1}
-	return w != s.width || h != s.height
+	scale := s.Scale()
+	if scale <= 0 {
+		scale = 1
+	}
+	inset := int(float64(s.topInset.Load())*scale + 0.5)
+	inset = min(max(inset, 0), max(s.height-1, 0))
+	availH := max(s.height-inset, 1)
+	x, y, w, h := FitRect(fw, fh, s.width, availH)
+	s.vp = viewport{X: float32(x), Y: float32(y + inset), W: float32(w), H: float32(h), MaxDepth: 1}
+	return inset > 0 || w != s.width || h != s.height
 }
 
 // Close frees the surface.

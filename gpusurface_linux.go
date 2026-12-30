@@ -168,19 +168,26 @@ func (s *Surface) Wayland() bool { return s.way != nil }
 // EXT_image_dma_buf_import.
 func (s *Surface) X11() bool { return s.x11 != nil }
 
-// SetTopInset reserves px logical pixels (DIPs) at the top of the X11 video
-// child window so parent GTK chrome (such as a merged tab/title bar) stays
-// visible. It is a no-op on Wayland and picture mode.
+// SetTopInset reserves px logical pixels (DIPs) at the top of the video area
+// so parent GTK chrome (such as a merged tab/title bar) stays visible.
 func (s *Surface) SetTopInset(px int) {
-	if s.x11 == nil {
+	if s.x11 != nil {
+		s.x11.setTopInset(px)
+		s.layoutMu.Lock()
+		n := s.native
+		s.moved = true
+		s.layoutMu.Unlock()
+		s.x11.applyLayout(n)
 		return
 	}
-	s.x11.setTopInset(px)
-	s.layoutMu.Lock()
-	n := s.native
-	s.moved = true
-	s.layoutMu.Unlock()
-	s.x11.applyLayout(n)
+	if s.way != nil {
+		s.way.setTopInset(px)
+		s.layoutMu.Lock()
+		n := s.native
+		s.moved = true
+		s.layoutMu.Unlock()
+		s.way.applyLayout(n)
+	}
 }
 
 // Layout reads the place of MyGo's content in the window again, after the

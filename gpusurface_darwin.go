@@ -278,7 +278,8 @@ type Surface struct {
 
 	// fit places the frame in the drawable, scale x, y then offset x, y in
 	// clip space, for the vertex shader; the presenting thread's.
-	fit [4]float32
+	fit      [4]float32
+	topInset atomic.Int64
 
 	overlay      overlayRects
 	overlayPipe  uintptr
@@ -664,10 +665,21 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	return nil
 }
 
-// fitFrame places a fw x fh frame whole in the dw x dh drawable and
-// reports whether it leaves bars to clear.
+// SetTopInset reserves px logical pixels (DIPs) at the top of the video
+// area so parent UI chrome (such as a merged tab/title bar) stays visible.
+func (s *Surface) SetTopInset(px int) {
+	s.topInset.Store(int64(max(px, 0)))
+}
+
+// fitFrame places a fw x fh frame whole in the dw x dh drawable below any
+// reserved top inset and reports whether it leaves bars to clear.
 func (s *Surface) fitFrame(fw, fh, dw, dh uintptr) (bars bool) {
-	s.fit, bars = fitRect(fw, fh, dw, dh)
+	scale := s.Scale()
+	if scale <= 0 {
+		scale = 1
+	}
+	inset := uintptr(max(int(float64(s.topInset.Load())*scale+0.5), 0))
+	s.fit, bars = fitRectWithTopInset(fw, fh, dw, dh, inset)
 	return bars
 }
 

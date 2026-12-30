@@ -44,6 +44,7 @@ type waySurface struct {
 	// fit is the video's place in the backdrop as last committed.
 	fit                         [4]int
 	visibleWidth, visibleHeight int
+	topInset                    atomic.Int64
 
 	// clock is the clock wp_presentation reports on.
 	clock atomic.Int32
@@ -204,14 +205,20 @@ func (w *waySurface) queueParentCommit() {
 	}
 }
 
+func (w *waySurface) setTopInset(px int) {
+	w.topInset.Store(int64(max(px, 0)))
+}
+
 // applyLayout places and sizes the backdrop on the content.
 func (w *waySurface) applyLayout(n Native) {
 	if !n.hasArea() {
 		return
 	}
-	w.backSub.Marshal(wl.SubsurfaceSetPosition, nil, 0, wl.Int(n.AreaX), wl.Int(n.AreaY))
-	w.backView.Marshal(wl.ViewportSetDest, nil, 0, wl.Int(n.AreaW), wl.Int(n.AreaH))
-	w.setOpaque(w.back, n.AreaW, n.AreaH)
+	inset := min(max(int(w.topInset.Load()), 0), max(n.AreaH-1, 0))
+	areaH := max(n.AreaH-inset, 1)
+	w.backSub.Marshal(wl.SubsurfaceSetPosition, nil, 0, wl.Int(n.AreaX), wl.Int(n.AreaY+inset))
+	w.backView.Marshal(wl.ViewportSetDest, nil, 0, wl.Int(n.AreaW), wl.Int(areaH))
+	w.setOpaque(w.back, n.AreaW, areaH)
 	w.back.Marshal(wl.SurfaceCommit, nil, 0)
 	if w.visibleWidth > 0 && w.visibleHeight > 0 && w.fitVideo(n, w.visibleWidth, w.visibleHeight) {
 		w.video.Marshal(wl.SurfaceCommit, nil, 0)
@@ -285,7 +292,7 @@ func (w *waySurface) releaseOwned(buf wl.Proxy) {
 }
 
 func (w *waySurface) fitVideo(n Native, width, height int) bool {
-	fit := fittedVideoRect(n, width, height)
+	fit := fittedVideoRectWithInset(n, width, height, int(w.topInset.Load()))
 	if fit == w.fit {
 		return false
 	}
@@ -299,8 +306,14 @@ func (w *waySurface) fitVideo(n Native, width, height int) bool {
 // fittedVideoRect uses GTK logical pixels. Wayland applies the buffer's
 // pixel dimensions only to the source rectangle, never to the destination.
 func fittedVideoRect(n Native, width, height int) [4]int {
-	x, y, fw, fh := FitRect(width, height, n.AreaW, n.AreaH)
-	return [4]int{n.AreaX + x, n.AreaY + y, max(fw, 1), max(fh, 1)}
+	return fittedVideoRectWithInset(n, width, height, 0)
+}
+
+func fittedVideoRectWithInset(n Native, width, height, topInset int) [4]int {
+	inset := min(max(topInset, 0), max(n.AreaH-1, 0))
+	areaH := max(n.AreaH-inset, 1)
+	x, y, fw, fh := FitRect(width, height, n.AreaW, areaH)
+	return [4]int{n.AreaX + x, n.AreaY + inset + y, max(fw, 1), max(fh, 1)}
 }
 
 func (w *waySurface) commitBuffer(n Native, buf wl.Proxy, width, height int, tag, submitted int64, rec int) {
