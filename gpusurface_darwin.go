@@ -169,22 +169,26 @@ func Now() int64 {
 }
 
 func msg(obj uintptr, sel objc.SEL) uintptr {
-	r, _, _ := syscall6(lib.msgSend, obj, uintptr(sel), 0, 0, 0, 0)
+	// Use purego.SyscallN (runtime.cgocall) instead of syscall6 (runtime.libcCall):
+	// Metal/CoreAnimation calls such as nextDrawable/commit can synchronously
+	// invoke onPresented (a purego callback) on the calling thread, and shrinking
+	// the Go stack inside libcCall aborts with "shrinking stack in libcall".
+	r, _, _ := purego.SyscallN(lib.msgSend, obj, uintptr(sel))
 	return r
 }
 
 func msg1(obj uintptr, sel objc.SEL, a uintptr) uintptr {
-	r, _, _ := syscall6(lib.msgSend, obj, uintptr(sel), a, 0, 0, 0)
+	r, _, _ := purego.SyscallN(lib.msgSend, obj, uintptr(sel), a)
 	return r
 }
 
 func msg2(obj uintptr, sel objc.SEL, a, b uintptr) uintptr {
-	r, _, _ := syscall6(lib.msgSend, obj, uintptr(sel), a, b, 0, 0)
+	r, _, _ := purego.SyscallN(lib.msgSend, obj, uintptr(sel), a, b)
 	return r
 }
 
 func msg3(obj uintptr, sel objc.SEL, a, b, c uintptr) uintptr {
-	r, _, _ := syscall6(lib.msgSend, obj, uintptr(sel), a, b, c, 0)
+	r, _, _ := purego.SyscallN(lib.msgSend, obj, uintptr(sel), a, b, c)
 	return r
 }
 
@@ -609,7 +613,7 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	pool, _, _ := syscall6(lib.poolPush, 0, 0, 0, 0, 0, 0)
 	d := msg(s.layer, selNextDrawable)
 	if d == 0 {
-		syscall6(lib.poolPop, pool, 0, 0, 0, 0, 0)
+		purego.SyscallN(lib.poolPop, pool)
 		return errNoDrawable
 	}
 	cb := msg(s.queue, selCommandBuffer)
@@ -661,7 +665,7 @@ func (s *Surface) PresentTagged(surface uintptr, tag int64) error {
 	}
 	msg1(cb, selPresentDrawable, d)
 	msg(cb, selCommit)
-	syscall6(lib.poolPop, pool, 0, 0, 0, 0, 0)
+	purego.SyscallN(lib.poolPop, pool)
 	return nil
 }
 
